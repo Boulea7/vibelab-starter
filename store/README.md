@@ -22,9 +22,10 @@ contains the `PXRC-Package-R1001` three-layer PNG icon
 and the `icon_3d_list` / `icon_sdf_list` arrays in
 `values/drawables_3d.xml`. The suffix convention matches the official PICO icon
 tool and the proven template: **`layer_0` is the opaque inscribed-circle
-background** (the R1001 alpha == 255 redline layer), `layer_1` is the middle
-glass plate/ring, and `layer_2` is the front mark; the XML arrays list the stack
-as `[layer_2, layer_1, layer_0]`.
+background** (the R1001 alpha == 255 redline layer), `layer_1` is the single
+brand-accent glass card (576×392 at canvas box `(224,316)-(800,708)`, radius
+100; the old orbit ring + white plate were removed), and `layer_2` is the
+auto-fitted front mark; the XML arrays list the stack as `[layer_2, layer_1, layer_0]`.
 
 ## Regenerate the icon set from one 1024 PNG
 
@@ -45,13 +46,27 @@ python3 tools/make_icon.py
 `make_icon.py` produces the upload JPG, the flat launcher PNG, the three R1001
 color layers, the three signed-distance masks and `drawables_3d.xml`, then
 verifies the PXRC redline (1024×1024 and every pixel inside the inscribed circle
-of `icon_3d_layer_0.png` has alpha == 255) and the JPG byte limit. Use
-`--accent '#2E5BFF'` to retint the generated liquid-glass framing.
+of `icon_3d_layer_0.png` has alpha == 255), the JPG byte limit and the card
+margins. Use `--accent '#2E5BFF'` to retint the glass card and the default
+mark's tinted shade.
 
-Best source artwork: a 1024×1024 transparent PNG with your mark centered inside
-roughly a 460 px safe area. The source is used verbatim as the front layer
-(`icon_3d_layer_0.png`); the script generates the opaque inscribed-circle
-background and the glass ring/plate middle layer around it.
+**Composition rule (fixed after three apps built from this template shipped with
+an oversized mark overflowing the card):** the icon is just the unchanged R1001
+circle background + one accent-colored glass card + the front mark — no ring,
+no second plate.
+The mark is auto-fitted: its alpha ≥ 128 bounding box is scaled to at most 70%
+of the card width and 70% of the card height and centered, leaving ≥ 12%
+padding on every side (the default geometry actually yields 15.1% on the tight
+axis). Any 1024×1024 transparent PNG works as `--source` (full-bleed art is
+shrunk automatically); the built-in `--init-source` mark is a white glass
+sparkle tuned to read on the blue card at 96 px.
+
+`python3 tools/make_icon.py --check` re-measures the generated
+`icon_3d_layer_2.png` against the card box and prints every number (card box,
+mark bbox, per-side px/%, minimum padding). It FAILs (exit 1) when any side
+padding is below 8% or the mark touches/overflows the card edge, and WARNs
+(exit 0) in the 8–12% band; the fitted default icon reports
+`minimum side padding: 15.1% -> PASS`.
 
 ## Regenerate the poster and detail image
 
@@ -77,7 +92,9 @@ and checked for exact pixel dimensions.
    with real headset screenshots at 2560×1440; the narrative order recommended by
    the rules doc is hook frame → core flow → Space Pro capabilities →
    multi-window → art → share card.
-2. Re-run both scripts after changing the brand accent or name.
+2. Re-run both scripts after changing the brand accent or name, then run
+   `.venv/bin/python tools/make_icon.py --check` and confirm `check: OK` with
+   the margin line `-> PASS` (no FAIL/WARN).
 3. Run `python3 -I tools/vibelab_check.py` from the repo root to validate the
    manifest, assets and project static rules. After a build it auto-detects the
    APK and also runs the `zipalign -P 16` / ELF 16 KB alignment checks (or pass
