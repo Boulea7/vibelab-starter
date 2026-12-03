@@ -328,6 +328,40 @@ class FixtureTestCase(unittest.TestCase):
         self.assertEqual(payload["summary"]["FAIL"], 0)
         self.assertIn("findings", payload)
 
+    def _write_fake_apk_at_yaml_path(self) -> Path:
+        apk_dir = self.root / "app" / "build" / "outputs" / "apk" / "release"
+        apk_dir.mkdir(parents=True, exist_ok=True)
+        apk = apk_dir / "app-release-unsigned.apk"
+        with zipfile.ZipFile(apk, "w") as zf:
+            zf.writestr("lib/arm64-v8a/libgood.so", make_elf64(0x4000))
+        return apk
+
+    def test_bare_check_auto_detects_built_apk(self) -> None:
+        # 构建后即使不传 --apk，默认命令也应自动探测 vibelab.yaml build.apk_path
+        apk = self._write_fake_apk_at_yaml_path()
+        with mock.patch.object(vc, "find_zipalign", return_value=None):
+            rep = self.run_check()
+        self.assertIsNotNone(rep.apk)
+        self.assertEqual(rep.apk, apk.resolve())
+        native = [f for f in rep.findings if f.id == "apk_native_align"]
+        self.assertEqual(len(native), 1)
+        self.assertEqual(native[0].status, "PASS", msg=native[0].message)
+        self.assertFalse(rep.has_fail, msg="\n".join(
+            f"[{f.id}] {f.status} {f.message}"
+            for f in rep.findings if f.status == "FAIL"))
+
+    def test_cli_bare_json_reports_auto_detected_apk(self) -> None:
+        apk = self._write_fake_apk_at_yaml_path()
+        buf = io.StringIO()
+        with mock.patch.object(vc, "find_zipalign", return_value=None):
+            with redirect_stdout(buf):
+                rc = vc.main([str(self.root), "--json"])
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["verdict"], "pass")
+        self.assertIsNotNone(payload["apk"])
+        self.assertEqual(Path(payload["apk"]), apk.resolve())
+
     def test_subprocess_runs_under_python_isolated_mode(self) -> None:
         """以 python3 -I 子进程运行，证明仅依赖标准库且隔离模式可用。"""
         checker = TOOLS_DIR / "vibelab_check.py"
@@ -704,6 +738,43 @@ class ElfAndApkTests(unittest.TestCase):
         self.assertEqual(za.status, "PASS", msg=za.message + za.hint)
         self.assertEqual(na.status, "PASS", msg=na.message + na.hint)
         self.assertEqual(sz.status, "PASS", msg=sz.message)
+
+
+class AutoDetectApkTests(unittest.TestCase):
+    def test_prefers_yaml_apk_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            apk = root / "custom" / "out.apk"
+            apk.parent.mkdir(parents=True)
+            apk.write_bytes(b"PK\x03\x04")
+            data = {"build": {"apk_path": "custom/out.apk"}}
+            self.assertEqual(vc.auto_detect_apk(root, data), apk.resolve())
+
+    def test_falls_back_to_standard_release_unsigned(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            apk = root / "app" / "build" / "outputs" / "apk" / "release" / "app-release-unsigned.apk"
+            apk.parent.mkdir(parents=True)
+            apk.write_bytes(b"PK\x03\x04")
+            self.assertEqual(vc.auto_detect_apk(root, {}), apk.resolve())
+
+    def test_missing_yaml_path_falls_back_to_debug_glob(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            apk = root / "app" / "build" / "outputs" / "apk" / "debug" / "app-debug.apk"
+            apk.parent.mkdir(parents=True)
+            apk.write_bytes(b"PK\x03\x04")
+            data = {"build": {"apk_path":
+                              "app/build/outputs/apk/release/app-release-unsigned.apk"}}
+            self.assertEqual(vc.auto_detect_apk(root, data), apk.resolve())
+
+    def test_returns_none_when_no_apk(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertIsNone(vc.auto_detect_apk(root, None))
+            self.assertIsNone(vc.auto_detect_apk(root, {}))
+            self.assertIsNone(vc.auto_detect_apk(root, {"build": {}}))
+            self.assertIsNone(vc.auto_detect_apk(root, {"build": {"apk_path": "nope.apk"}}))
 
 
 if __name__ == "__main__":

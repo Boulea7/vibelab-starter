@@ -36,17 +36,22 @@
    ```
    脚本会移动 `app/src/main/kotlin/...` 包目录，并重写 Gradle、Kotlin、XML、YAML、Markdown 中的全部包引用。包名不能沿用 `io.github.boulea7.vibelabstarter` 或任何 `template`/`example` 默认值。
 3. **改应用名与文案**：编辑 `app/src/main/res/values/strings.xml`、`values-zh-rCN/strings.xml`、`values-en/strings.xml` 的 `app_name`，以及根目录 `vibelab.yaml` 的 `app.name / slogan / description / version.notes`（长度与 Markdown 白名单见规则文档 §5.2）。
-4. **生成物料**（需要 Pillow：`python3 -m pip install --user pillow`，或建虚拟环境）：
+4. **生成物料**（图片脚本需要 Pillow；`rename_package.py` 与 `vibelab_check.py` 只用 Python 标准库）。在 macOS 自带 / Homebrew / uv 管理的 Python 上，`python3 -m pip install --user pillow` 可能因 PEP 668「externally managed」被拒绝，推荐先建虚拟环境：
    ```sh
+   python3 -m venv .venv && .venv/bin/pip install --quiet pillow
    # 用你自己的 1024x1024 透明 Logo 替换 store/source/icon-source-1024.png 后：
-   python3 tools/make_icon.py
+   .venv/bin/python tools/make_icon.py
    # 用头显实拍的 2560x1440 截图生成海报与详情图（不带 --screenshot 时使用内置占位 mock）：
-   python3 tools/make_poster.py --screenshot store/source/你的截图.png \
+   .venv/bin/python tools/make_poster.py --screenshot store/source/你的截图.png \
        --title "你的作品名" --title-en "Your App Name"
    ```
+   也可用 `uv venv && uv pip install pillow && uv run python tools/make_icon.py`；在允许用户级安装的 Python 上仍可 `python3 -m pip install --user pillow` 后直接 `python3 tools/make_icon.py`。
    产物落在 `store/`（`icon-1024.jpg`、`poster-2560x1440.jpg`、`detail-1.jpg`、`square-poster-1024.jpg`）与 `app/src/main/res/`（R1001 三层图标、SDF、launcher）。
 5. **如实填写 AI 字段**：`vibelab.yaml` 的 `build.ai_tool` 与 `build.ai_model` 在 Vibe Lab 面向用户展示，必须按你这件作品**真实的生产工具链**填写（预设：Claude Code / Codex CLI / Cursor / Trae CLI / GitHub Copilot；模型名可自定义）。同时把 `build.repo_url` 改成你的仓库地址，按真机实际能力调整 `build.features`（至少 1 项枚举）。
-6. **本地构建验证**（JDK 17 或 21 均可，工程字节码目标 ≤ 17）：
+6. **本地构建验证**（JDK 17 或 21 均可，工程字节码目标 ≤ 17）。前置：本机有 JDK 17/21 与 Android SDK（`platforms;android-35`、`build-tools;35.0.0+`，装 Android Studio 即自带）。全新克隆后若直接构建报 `SDK location not found`，先导出 SDK 路径（macOS Android Studio 默认位置），或用 Android Studio 打开一次工程让它生成已被 `.gitignore` 忽略的 `local.properties`：
+   ```sh
+   export ANDROID_HOME="$HOME/Library/Android/sdk"
+   ```
    ```sh
    ./gradlew assembleDebug
    ./gradlew assembleRelease          # 默认无签名配置 -> app-release-unsigned.apk，无需任何密钥
@@ -55,9 +60,12 @@
    ```
 7. **跑规则校验器**：
    ```sh
-   python3 tools/vibelab_check.py
+   python3 -I tools/vibelab_check.py
+   # 已构建出 APK 时，裸命令会自动探测 vibelab.yaml 的 build.apk_path 与
+   # app/build/outputs 标准产物，追加 APK 三项检查；也可显式指定：
+   python3 -I tools/vibelab_check.py --apk app/build/outputs/apk/release/app-release-unsigned.apk
    ```
-   它按 `tools/vibelab_rules.json` 校验 YAML 契约、枚举勘误、物料尺寸/体积、仓库与 Gradle 静态规则、ABI 与 16KB 对齐等。
+   它按 `tools/vibelab_rules.json` 校验 YAML 契约、枚举勘误、物料尺寸/体积、仓库与 Gradle 静态规则、ABI 与 16KB 对齐；检测到 APK 时还会执行 `zipalign -c -P 16` 与原生库 ELF `p_align ≥ 0x4000` 强制检查（找不到 build-tools/zipalign 时该项给 WARN，ELF 解析仍由标准库完成）。
 8. **提交并锁定 Commit**：
    ```sh
    git add -A && git commit -m "feat: my spatial app"
@@ -107,6 +115,7 @@ vibelab-starter/
 │   ├── make_icon.py                # 1024 PNG -> JPG + R1001 三层 + SDF（需 Pillow）
 │   ├── make_poster.py              # 2560x1440 海报/详情 + 1024 方海报（需 Pillow）
 │   └── fonts/                      # 随仓分发的 Noto Sans SC（OFL 1.1）+ 许可证
+├── skills/vibelab-publish/SKILL.md  # Agent 发布工作流技能（检查/物料/构建/提交边界）
 ├── store/                          # 提交物料（生成产物 + source/ 源图 + README）
 ├── gradle/wrapper/                 # Gradle 8.13 wrapper（必须随仓提交，勿删 gradle/）
 ├── build.gradle.kts                # 根插件声明（apply false）
@@ -127,7 +136,7 @@ vibelab-starter/
 - 依赖只来自 `google()`、`mavenCentral()`、`gradlePluginPortal()` 与 PICO SDK 的公开仓库 `https://artifact.bytedance.com/repository/Volcengine`；**没有 `mavenLocal()`、没有私有凭据源**。
 - Release 默认**不配置签名**：Vibe Lab 云端用平台密钥统一签名，因此 `./gradlew assembleRelease` 在没有任何 keystore 的环境也能成功，产物为 `app/build/outputs/apk/release/app-release-unsigned.apk`。
 - 仅当你想在本地把头显装上 release 包时，加 `-Pvibelab.localDebugSigning=true`，release 变体才复用 AGP 自动生成的 debug keystore 签名，产出 `app-release.apk`。该开关默认关闭，CI 与云端构建都不会设置它。
-- 原生库打包 `jniLibs.useLegacyPackaging = false`（`extractNativeLibs="false"`），配合 AGP 8.13 / NDK 27 产出 16 KB 页对齐的 arm64-v8a `.so`；校验器按 `p_align >= 0x4000` 强制检查（官方文档当前对 Android Spatial 正文为 warn 口径，模板按 enforce 自检，见规则文档 §3.5 待复核 #4）。
+- 原生库打包 `jniLibs.useLegacyPackaging = false`（`extractNativeLibs="false"`），配合 AGP 8.13 / NDK 27 产出 16 KB 页对齐的 arm64-v8a `.so`；校验器对 APK 按 `p_align >= 0x4000` 与 `zipalign -P 16` 强制检查——构建后裸跑 `python3 -I tools/vibelab_check.py` 会自动探测产物并执行（或显式 `--apk <apk>`；CI 显式传 `--apk`）。官方文档当前对 Android Spatial 正文为 warn 口径，模板按 enforce 自检，见规则文档 §3.5 待复核 #4。
 
 ---
 
@@ -175,10 +184,10 @@ Toolchain: Kotlin 2.1.20, PICO Spatial SDK BOM 6.3.4, Gradle 8.13 wrapper, AGP 8
 2. Rename the package before the first submission (immutable afterwards):
    `python3 tools/rename_package.py io.github.<you>.<app>` (add `--dry-run` to preview).
 3. Set `app_name` in `app/src/main/res/values*/strings.xml` and fill `app.*` / `version.*` in `vibelab.yaml`.
-4. Install Pillow (`python3 -m pip install --user pillow`), replace `store/source/icon-source-1024.png` with your 1024×1024 logo and run `python3 tools/make_icon.py`; capture a 2560×1440 headset screenshot and run `python3 tools/make_poster.py --screenshot <png> --title "..." --title-en "..."`.
+4. The image scripts need Pillow (the renamer and checker are stdlib-only). On macOS/Homebrew/uv Python, `python3 -m pip install --user pillow` may be rejected by PEP 668 ("externally managed"); use a virtualenv instead: `python3 -m venv .venv && .venv/bin/pip install --quiet pillow`, then replace `store/source/icon-source-1024.png` with your 1024×1024 logo and run `.venv/bin/python tools/make_icon.py`; capture a 2560×1440 headset screenshot and run `.venv/bin/python tools/make_poster.py --screenshot <png> --title "..." --title-en "..."`. (`uv venv && uv pip install pillow && uv run python tools/make_icon.py` also works; `pip install --user` works on non-externally-managed Pythons.)
 5. Fill `build.ai_tool` and `build.ai_model` truthfully — these are shown to Vibe Lab users — plus `build.repo_url` and at least one valid `build.features` enum.
-6. Build: `./gradlew assembleDebug` and `./gradlew assembleRelease` (keyless unsigned output). For a debug-signed installable release locally only: `./gradlew assembleRelease -Pvibelab.localDebugSigning=true` (flag defaults OFF; CI/cloud never set it).
-7. Run `python3 tools/vibelab_check.py`.
+6. Build: `./gradlew assembleDebug` and `./gradlew assembleRelease` (keyless unsigned output). Prerequisites: JDK 17 or 21 and an Android SDK with `platforms;android-35` and `build-tools;35.0.0+` (Android Studio provides both). On a fresh clone, if Gradle fails with `SDK location not found`, export `ANDROID_HOME="$HOME/Library/Android/sdk"` (the default macOS Android Studio path) or open the project in Android Studio once to generate the gitignored `local.properties`. For a debug-signed installable release locally only: `./gradlew assembleRelease -Pvibelab.localDebugSigning=true` (flag defaults OFF; CI/cloud never set it).
+7. Run `python3 -I tools/vibelab_check.py`. Once an APK exists, the bare command auto-detects it from `vibelab.yaml`'s `build.apk_path` / the standard `app/build/outputs` locations and additionally runs `zipalign -c -P 16` and the ELF `p_align >= 0x4000` gate; pass `--apk <path>` to point at an explicit APK (CI does so).
 8. Commit, push, and copy the full 40-char SHA from `git rev-parse HEAD`.
 9. Open <https://developer-cn.picoxr.com/vibelab/myapp>, create the work, upload the `store/` assets, and submit with the GitHub URL + Commit SHA and tech stack **Android Spatial**. For a private repo, add the platform's read-only **PICO Vibe Lab** deploy key first.
 

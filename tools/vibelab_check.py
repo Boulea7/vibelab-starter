@@ -11,8 +11,12 @@ vibelab_check.py — PICO Vibe Lab 提交前自检器（仅使用 Python 标准�
     repo_path        Gradle 工程根目录（含 settings.gradle(.kts)）。
                      单应用仓传仓库根；monorepo 传 android/ 之类的 Gradle 根。
                      默认当前目录。
-    --apk PATH       可选：额外校验 APK（zipalign -c -P 16、原生库 ELF
-                     16KB 对齐、体积 < 100 MiB）。
+    --apk PATH       可选：显式指定要校验的 APK（zipalign -c -P 16、原生库 ELF
+                     16KB 对齐、体积 < 100 MiB）。省略时自动探测已构建产物：
+                     优先 vibelab.yaml 的 build.apk_path，其次 AGP 标准输出
+                     app/build/outputs/apk/{release/app-release-unsigned.apk,
+                     release/app-release.apk, debug/app-debug.apk}；
+                     找到即执行 APK 三项检查，找不到则只跑仓库/清单/物料静态检查。
     --json           输出结构化 JSON（便于 CI / 工作流解析）。
 
 退出码: 0 = 无 FAIL（允许 WARN）；1 = 存在 FAIL；2 = 参数/路径错误。
@@ -38,7 +42,7 @@ from dataclasses import dataclass, asdict, field
 from pathlib import Path
 from typing import Any, Optional
 
-CHECKER_VERSION = "1.0.0"
+CHECKER_VERSION = "1.1.0"
 RULES_FILENAME = "vibelab_rules.json"
 
 ALIGN_16K = 0x4000
@@ -661,6 +665,36 @@ def find_zipalign() -> Optional[str]:
     # 某些环境没有可执行位
     if zipalign.is_file():
         return str(zipalign)
+    return None
+
+
+# AGP 标准 APK 输出位置（按提交/云构建口径的优先级排序）。
+APK_OUTPUT_CANDIDATES = (
+    "app/build/outputs/apk/release/app-release-unsigned.apk",
+    "app/build/outputs/apk/release/app-release.apk",
+    "app/build/outputs/apk/debug/app-debug.apk",
+)
+
+
+def auto_detect_apk(repo: Path, manifest_data: Any) -> Optional[Path]:
+    """在未显式传 ``--apk`` 时探测已构建的 APK。
+
+    优先使用 ``vibelab.yaml`` 团队扩展段 ``build.apk_path``（starter 指向
+    云口径的 unsigned release 产物）；该路径不存在时回退到 AGP 标准输出
+    位置。只返回磁盘上真实存在的文件；找不到返回 None（此时跳过 APK 检查）。
+    """
+    if isinstance(manifest_data, dict):
+        build = manifest_data.get("build")
+        if isinstance(build, dict):
+            rel = build.get("apk_path")
+            if isinstance(rel, str) and rel.strip():
+                candidate = (repo / rel.strip())
+                if candidate.is_file():
+                    return candidate.resolve()
+    for rel in APK_OUTPUT_CANDIDATES:
+        candidate = repo / rel
+        if candidate.is_file():
+            return candidate.resolve()
     return None
 
 
@@ -1870,6 +1904,13 @@ def run_checks(repo_path: str | Path, apk_path: Optional[str | Path] = None,
         # 清单缺失时仍尝试扫描赛事方海报（可能放在 assets/）
         check_contest_poster(rep, rules)
 
+    if apk is None:
+        # 未显式 --apk：构建后自动探测产物，让 README/CI 的裸命令也能跑
+        # zipalign -P 16 与 ELF 16KB 对齐这一硬门禁；无产物则安静跳过。
+        apk = auto_detect_apk(repo, data if isinstance(data, dict) else None)
+        if apk is not None:
+            rep.apk = apk
+
     if apk is not None:
         check_apk(rep)
 
@@ -1912,7 +1953,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     parser.add_argument("repo_path", nargs="?", default=".",
                         help="Gradle 工程根目录（默认当前目录）")
-    parser.add_argument("--apk", default=None, help="可选 APK 路径，执行 zipalign/16KB/体积检查")
+    parser.add_argument("--apk", default=None,
+                        help="APK 路径，执行 zipalign/16KB/体积检查；省略时自动探测 "
+                             "vibelab.yaml build.apk_path 与 app/build/outputs 标准产物")
     parser.add_argument("--json", action="store_true", help="输出 JSON")
     parser.add_argument("--version", action="version", version=f"vibelab_check {CHECKER_VERSION}")
     args = parser.parse_args(argv)

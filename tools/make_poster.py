@@ -13,7 +13,11 @@ the glass frame). Without --screenshot the script renders a clean mock of the He
 Space two-window UI so the committed template ships spec-valid placeholder material;
 replace it with a real capture before your own submission.
 
-Requirements: Pillow (``python3 -m pip install --user pillow``).
+Requirements: Pillow. Install into a virtualenv (recommended on Homebrew/uv
+Python, which is PEP 668 externally managed):
+``python3 -m venv .venv && .venv/bin/pip install pillow`` then run with
+``.venv/bin/python tools/make_poster.py``; or ``python3 -m pip install --user pillow``
+on a Python that allows user installs.
 
 Examples:
   python3 tools/make_poster.py
@@ -33,7 +37,11 @@ try:
 except ImportError:  # pragma: no cover
     sys.stderr.write(
         "ERROR: Pillow is required by tools/make_poster.py.\n"
-        "Install it with:  python3 -m pip install --user pillow\n"
+        "Recommended (works on Homebrew/uv/PEP 668 Python):\n"
+        "  python3 -m venv .venv && .venv/bin/pip install pillow\n"
+        "  .venv/bin/python tools/make_poster.py\n"
+        "Or with uv:  uv venv && uv pip install pillow && uv run python tools/make_poster.py\n"
+        "On a non-externally-managed Python you may also use:  python3 -m pip install --user pillow\n"
     )
     raise SystemExit(2)
 

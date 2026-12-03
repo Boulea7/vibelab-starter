@@ -47,10 +47,11 @@ description: Take any PICO Spatial / Android XR Gradle project to a PICO Vibe La
 ## 2. 运行检查器（核心迭代循环）
 
 ```sh
-# 静态 + 清单 + 物料检查（不需要 APK）
+# 仓库 + 清单 + 物料静态检查；若已构建出 APK，会自动探测
+# （vibelab.yaml build.apk_path -> app/build/outputs 标准产物）并追加 APK 三项检查
 python3 -I tools/vibelab_check.py <gradle-root>
 
-# 构建后加 APK 检查（zipalign -c -P 16、ELF p_align、体积）
+# 显式指定 APK（zipalign -c -P 16、ELF p_align、体积）；自动探测找不到时用这个
 python3 -I tools/vibelab_check.py <gradle-root> \
   --apk <gradle-root>/app/build/outputs/apk/release/app-release-unsigned.apk
 
@@ -58,12 +59,15 @@ python3 -I tools/vibelab_check.py <gradle-root> \
 python3 -I tools/vibelab_check.py <gradle-root> --apk <apk> --json
 ```
 
+- 裸命令的 APK 自动探测只认磁盘上真实存在的产物；未构建时安静跳过 APK 检查，
+  并保留 `build.apk_path` 不存在的 WARN 提示先构建。`--apk` 始终优先。
+
 - 输出每条 `[PASS] / [WARN] / [FAIL]` + 中文说明 + `修复建议`。
 - 退出码：`0` = 无 FAIL（允许 WARN）；`1` = 有 FAIL；`2` = 路径/参数错误。
   CI 中应把 FAIL 作为阻断；WARN（占位符、网页/CLI 长度口径差异、参赛前缀等）
   要逐条人工确认。
 - 修改检查器后运行自测：`python3 -I tools/test_vibelab_check.py`
-  （33 个 unittest，夹具在临时目录生成；也可
+  （39 个 unittest，夹具在临时目录生成，含 APK 自动探测与合成 ELF 对齐用例；也可
   `python3 -I -m unittest discover -s tools -p 'test_*.py'`）。
 
 推荐循环：**构建 → 带 `--apk` 跑检查 → 按 FAIL 修复 → 重新构建 → 复跑直到
@@ -144,8 +148,12 @@ python3 tools/make_poster.py --screenshot store/source/你的截图.png \
 # 产物：store/poster-2560x1440.jpg、store/detail-1.jpg、store/square-poster-1024.jpg
 ```
 
-`make_icon.py`/`make_poster.py` 依赖 Pillow（按各脚本/README 提示安装到 venv 或
-`pip install --user pillow`）；**`vibelab_check.py` 不需要 Pillow**。
+`make_icon.py`/`make_poster.py` 依赖 Pillow。在 Homebrew/uv 等 PEP 668
+externally-managed Python 上 `pip install --user` 会被拒，优先建虚拟环境：
+`python3 -m venv .venv && .venv/bin/pip install pillow`，然后用
+`.venv/bin/python tools/make_icon.py`（或 `uv venv && uv pip install pillow && uv run ...`）；
+各脚本缺 Pillow 时会打印同样的安装提示。**`vibelab_check.py` 与
+`rename_package.py` 不需要 Pillow/PyYAML，纯标准库，一律 `python3 -I` 运行**。
 赛事另需 `store/square-poster-1024.jpg`（1024×1024 JPG ≤5 MiB）。
 
 ## 6. 构建验证（JDK 17 云口径 + JDK 21 本地）

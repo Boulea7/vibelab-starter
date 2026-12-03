@@ -512,6 +512,18 @@ AI 工具使用规模或模型品牌不单独决定得分；高级空间能力�
 5. **文案/合规检查**：Markdown 白名单语法（拒绝表格、图片、HTML、二级以上标题等）；赛事前缀存在性（按 profile 开关）；AI 字段非占位符且与 `journal.jsonl`/提交记录可对应（人工核验项）。
 6. **提交前人工项**：干净克隆 `./gradlew assembleRelease` 通过；同版 30 分钟 soak；本人登录表单锁定 SHA；双回执存档。
 
+### 9.1 本仓校验器的实际运行方式
+
+上述检查层级由同仓 `tools/vibelab_check.py`（纯标准库，规则数据 `tools/vibelab_rules.json`，自测 `tools/test_vibelab_check.py`，共 39 个 unittest）实现：
+
+```sh
+python3 -I tools/vibelab_check.py [gradle-root] [--apk <apk>] [--json]
+```
+
+- 不带 `--apk` 时执行第 1–3、5 层与仓库静态检查；若磁盘上存在 APK，会自动探测 `vibelab.yaml` 的 `build.apk_path`，回退 `app/build/outputs/apk/release/app-release-unsigned.apk`、`app-release.apk`、`debug/app-debug.apk`，并追加第 4 层的 APK 三项（体积 <100 MiB、`zipalign -c -P 16`、每个 `.so` 的 PT_LOAD `p_align ≥ 0x4000` 与 ABI 仅 `arm64-v8a`）。显式 `--apk` 优先；CI（`.github/workflows/ci.yml`）在 `assembleRelease` 后显式传 `--apk` 并运行 unittest。
+- 退出码：`0` 无 FAIL（允许 WARN）；`1` 有 FAIL；`2` 路径/参数错误。WARN（模板占位符、参赛前缀未证实、zipalign 缺失等）需人工逐条确认。
+- 审计 monorepo 时 `gradle-root` 传含 `settings.gradle(.kts)` 的目录（如 `android/`）；复制校验器到其他仓时须连同 `vibelab_rules.json` 放在同一 `tools/` 目录（也可用环境变量 `VIBELAB_RULES_JSON` 指定规则文件）。
+
 ---
 
 ## 10. 未验证 / 版本敏感规则清单（提交前必须复核）

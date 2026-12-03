@@ -29,7 +29,10 @@ as `[layer_2, layer_1, layer_0]`.
 ## Regenerate the icon set from one 1024 PNG
 
 ```sh
-python3 -m pip install --user pillow          # or: python3 -m venv .venv && .venv/bin/pip install pillow
+# Recommended on Homebrew/uv (PEP 668 externally-managed) Python:
+python3 -m venv .venv && .venv/bin/pip install pillow
+# then run the scripts with .venv/bin/python tools/make_icon.py
+# On a Python that allows user installs:  python3 -m pip install --user pillow
 
 # 1) (optional) write the built-in Hello Space default mark
 python3 tools/make_icon.py --init-source store/source/icon-source-1024.png
@@ -75,5 +78,7 @@ and checked for exact pixel dimensions.
    the rules doc is hook frame → core flow → Space Pro capabilities →
    multi-window → art → share card.
 2. Re-run both scripts after changing the brand accent or name.
-3. Run `python3 tools/vibelab_check.py` from the repo root to validate the
-   manifest, assets and project static rules.
+3. Run `python3 -I tools/vibelab_check.py` from the repo root to validate the
+   manifest, assets and project static rules. After a build it auto-detects the
+   APK and also runs the `zipalign -P 16` / ELF 16 KB alignment checks (or pass
+   `--apk app/build/outputs/apk/release/app-release-unsigned.apk` explicitly).
