@@ -29,9 +29,22 @@ and the `icon_3d_list` / `icon_sdf_list` arrays in
 `values/drawables_3d.xml`. The suffix convention matches the official PICO icon
 tool and the proven template: **`layer_0` is the opaque inscribed-circle
 background** (the R1001 alpha == 255 redline layer), `layer_1` is the single
-brand-accent glass card (576×392 at canvas box `(224,316)-(800,708)`, radius
-100; the old orbit ring + white plate were removed), and `layer_2` is the
-auto-fitted front mark; the XML arrays list the stack as `[layer_2, layer_1, layer_0]`.
+brand-accent glass card (one of the aspect-aware presets below; the old orbit
+ring + white plate were removed), and `layer_2` is the auto-fitted front mark;
+the XML arrays list the stack as `[layer_2, layer_1, layer_0]`.
+
+The card shape is chosen from `tools/make_icon.py`'s `CARD_PRESETS` by the
+front mark's alpha ≥ 128 bounding-box aspect ratio:
+
+| Preset | Canvas box `(x0,y0)-(x1,y1)` | Size | Radius | Used for |
+| --- | --- | --- | --- | --- |
+| `landscape-576x392` (default `CARD_BOX`) | `(224,316)-(800,708)` | 576×392 | 100 | wide marks (AR ≳ 1.26) |
+| `near-square-584x544` | `(220,240)-(804,784)` | 584×544 | 120 | square / near-square subjects (the built-in sparkle is 352×352 and now uses this card, growing the mark from 274 px to 381 px) |
+
+Both boxes are centred at `(512,512)` and stay inside the R1001 inscribed
+circle. `--check` detects the card geometry baked into `icon_3d_layer_1.png`
+and measures `layer_2` against that preset, so regenerated and older
+landscape-card assets are both checked correctly.
 
 ## Regenerate the icon set from one 1024 PNG
 
@@ -60,19 +73,21 @@ mark's tinted shade.
 an oversized mark overflowing the card):** the icon is just the unchanged R1001
 circle background + one accent-colored glass card + the front mark — no ring,
 no second plate.
-The mark is auto-fitted: its alpha ≥ 128 bounding box is scaled to at most 70%
-of the card width and 70% of the card height and centered, leaving ≥ 12%
-padding on every side (the default geometry actually yields 15.1% on the tight
-axis). Any 1024×1024 transparent PNG works as `--source` (full-bleed art is
-shrunk automatically); the built-in `--init-source` mark is a white glass
-sparkle tuned to read on the blue card at 96 px.
+The mark is auto-fitted into the aspect-matched card: its alpha ≥ 128 bounding
+box is scaled to at most 70% of the card width and 70% of the card height and
+centered, leaving ≥ 12% padding on every side (the built-in square sparkle on
+the 584×544 card actually yields 14.9% on the tight axis). Any 1024×1024
+transparent PNG works as `--source` (full-bleed art is shrunk automatically);
+the built-in `--init-source` mark is a white glass sparkle tuned to read on the
+blue card at 96 px.
 
-`python3 tools/make_icon.py --check` re-measures the generated
-`icon_3d_layer_2.png` against the card box and prints every number (card box,
-mark bbox, per-side px/%, minimum padding). It FAILs (exit 1) when any side
-padding is below 8% or the mark touches/overflows the card edge, and WARNs
-(exit 0) in the 8–12% band; the fitted default icon reports
-`minimum side padding: 15.1% -> PASS`.
+`python3 tools/make_icon.py --check` detects the card shape from
+`icon_3d_layer_1.png`, re-measures the generated `icon_3d_layer_2.png` against
+that card box and prints every number (card shape/box, mark bbox, per-side
+px/%, minimum padding). It FAILs (exit 1) when any side padding is below 8% or
+the mark touches/overflows the card edge, and WARNs (exit 0) in the 8–12% band;
+the regenerated default icon reports
+`card shape: near-square-584x544` and `minimum side padding: 14.9% -> PASS`.
 
 ## Regenerate the store images from real Compose screens
 
@@ -148,8 +163,24 @@ and `real-windows-zh.png` into `detail-1.jpg`; outputs are re-encoded below the
 renders the original built-in two-window schematic mock and prints/stamps
 「当前为示意界面」.
 
+Store-image QA safeguards built into the pipeline (each covered by
+`tools/test_make_poster.py`):
+
+- **Contrast-safe badges:** every white-on-color badge/capsule is measured with
+  the WCAG contrast formula; if the fill is below 4.5:1 it is automatically
+  darkened toward black until the white text clears 4.5:1, and the measured
+  ratio (before/after when adjusted) is printed as `[contrast] ...`.
+- **CJK-aware wrapping:** `wrap_text()` keeps ASCII/Latin words intact, prefers
+  breaks after Chinese punctuation, spaces and the interpunct `·`, protects a
+  small lexicon of common two-character words (高频、自动、独立、协同 …) from
+  being split, and otherwise prefers even two-Han-character boundaries.
+- **No-crop frames:** screenshots are scaled by full aspect ratio
+  (`contain_fit`) into an aspect-matched frame; the frame edge is a
+  semi-transparent white glass highlight plus soft blurred shadows (no dark/grey
+  solid stroke), so portrait or arbitrary-size captures keep every edge.
+
 A real headset capture can still override both hero images (any size; it is
-cover-fitted into the glass frame):
+scaled in full proportion into the glass frame without cropping):
 
 ```sh
 python3 tools/make_poster.py \

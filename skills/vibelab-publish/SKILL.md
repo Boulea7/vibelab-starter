@@ -147,13 +147,21 @@ python3 tools/rename_package.py io.github.<you>.<app>
 python3 tools/make_icon.py            # 产出 store/icon-1024.jpg + app/src/main/res 下 R1001 三层 PNG/SDF
 python3 tools/make_icon.py --check    # 校验资产 + 前标边距，打印实测 px/%
 
-# 构图规则（2026-12-04 起，参考 cloudbreath-xr b49d7bd 修复）：
-#   layer_0 = 不变的 R1001 内切圆背景；layer_1 = 单个品牌强调色玻璃卡
-#   （盒 (224,316)-(800,708)，576x392；旧圆环+白 plate 已删除）；layer_2 = 前标。
+# 构图规则（2026-12-04 起，参考 cloudbreath-xr b49d7bd 修复；同日二次修订）：
+#   layer_0 = 不变的 R1001 内切圆背景；layer_1 = 单个品牌强调色玻璃卡；layer_2 = 前标。
+#   卡片按前标 alpha>=128 包围盒宽高比从 CARD_PRESETS 自动选：宽标用横向
+#   576x392（盒 (224,316)-(800,708)，圆角 100），方/近方标用近方形 584x544
+#   （盒 (220,240)-(804,784)，圆角 120；默认白色星光 352x352 用此卡，前标 274->381px）。
 #   前标按 alpha>=128 包围盒自动缩到 <= 卡宽/卡高的 70% 并居中，四边留白 >=12%
-#   （默认白色星光实测紧轴 15.1%，96px 仍清晰）。
-# --check 阈值：任一边 padding <8%（含贴边/溢出）= FAIL 退出 1；8%-12% = WARN 退出 0；>=12% = PASS。
+#   （默认星光在近方卡实测紧轴 14.9%，96px 仍清晰）。
+# --check 从 layer_1 识别实际卡片形状再量 layer_2；阈值：任一边 padding <8%
+#   （含贴边/溢出）= FAIL 退出 1；8%-12% = WARN 退出 0；>=12% = PASS。
 # 改完图标必须跑 .venv/bin/python tools/make_icon.py --check 看到 check: OK / -> PASS。
+# 海报管线同日加固：徽章白字 WCAG 对比度自动压暗到 >=4.5:1 并打印实测值；
+# 中文断行保护高频/自动/独立等双字词、不在 ASCII 词中间断、优先标点/间隔号后断；
+# 截图按完整比例 contain 进相框不裁边，框缘为半透明白高光+柔阴影（无深灰实线）。
+# 测试：python3 -I -m unittest discover -s tools -p 'test_*.py'（无 Pillow 时
+#   Pillow 用例 skip）与 .venv/bin/python -I -m unittest discover -s tools -p 'test_*.py' 全过。
 
 # 海报/详情/方海报（可用真机截图；内置 OFL Noto Sans SC）
 python3 tools/make_poster.py --screenshot store/source/你的截图.png \

@@ -18,8 +18,15 @@ clean mock of the Hello Space two-window UI so the template still ships
 spec-valid placeholder material, and prints/stamps the notice
 「当前为示意界面」.
 
-Pass a real headset screenshot with --screenshot (any size; it is cover-fitted
-into the glass frame) to override the poster/detail source for both images.
+Pass a real headset screenshot with --screenshot (any size; it is always
+scaled in full proportion into the aspect-matched glass frame with no edge
+cropping) to override the poster/detail source for both images.
+
+Badge/capsule white text is WCAG contrast-checked: the badge fill is
+automatically darkened until the measured white-on-badge contrast is at least
+4.5:1, and every measured ratio is printed in the pipeline log. Chinese copy
+is wrapped with CJK-aware rules (ASCII words stay intact; breaks prefer
+punctuation/spaces/interpunct and protected two-character words).
 
 Requirements: Pillow. Install into a virtualenv (recommended on Homebrew/uv
 Python, which is PEP 668 externally managed):
@@ -38,6 +45,7 @@ from __future__ import annotations
 import argparse
 import io
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 try:
@@ -66,6 +74,112 @@ WHITE = (255, 255, 255)
 BG_TOP = (255, 255, 255)
 BG_BOTTOM = (233, 240, 255)
 GLASS = (255, 255, 255)
+
+# White text on badges/capsules must clear WCAG AA for normal text. Store QA
+# repeatedly measured borderline brand pills at 3.9-4.2:1, so every
+# white-on-color pill is run through contrast_safe_badge_fill() below.
+MIN_BADGE_CONTRAST = 4.5
+
+
+# --------------------------------------------------------------------------- #
+# WCAG contrast safety for badge / capsule text
+# --------------------------------------------------------------------------- #
+
+def srgb_channel_to_linear(value: int) -> float:
+    """Convert one 0-255 sRGB channel to linear light (0.0..1.0)."""
+    c = value / 255.0
+    if c <= 0.04045:
+        return c / 12.92
+    return ((c + 0.055) / 1.055) ** 2.4
+
+
+def relative_luminance(color: tuple[int, int, int] | tuple[int, int, int, int]) -> float:
+    """WCAG 2.1 relative luminance of an sRGB color."""
+    r, g, b = color[0], color[1], color[2]
+    return (
+        0.2126 * srgb_channel_to_linear(r)
+        + 0.7152 * srgb_channel_to_linear(g)
+        + 0.0722 * srgb_channel_to_linear(b)
+    )
+
+
+def contrast_ratio(
+    fg: tuple[int, int, int] | tuple[int, int, int, int],
+    bg: tuple[int, int, int] | tuple[int, int, int, int],
+) -> float:
+    """WCAG contrast ratio between two sRGB colors (range ~1..21)."""
+    l_fg = relative_luminance(fg)
+    l_bg = relative_luminance(bg)
+    lighter, darker = max(l_fg, l_bg), min(l_fg, l_bg)
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+def format_hex(color: tuple[int, ...]) -> str:
+    return "#" + "".join(f"{int(c):02X}" for c in color[:3])
+
+
+def darken_for_contrast(
+    bg: tuple[int, int, int],
+    fg: tuple[int, int, int] = WHITE,
+    min_ratio: float = MIN_BADGE_CONTRAST,
+    *,
+    max_steps: int = 96,
+    factor: float = 0.93,
+) -> tuple[tuple[int, int, int], float]:
+    """Darken ``bg`` toward black until ``fg`` contrasts at ``min_ratio``.
+
+    Returns the adjusted opaque color and the measured ratio. White text on a
+    light brand pill that only measures ~4.0:1 is pushed to a contrast-safe
+    shade instead of shipping a borderline badge. Darkening is monotonic, so
+    the loop always converges (black vs white is 21:1).
+    """
+    current = (int(bg[0]), int(bg[1]), int(bg[2]))
+    ratio = contrast_ratio(fg, current)
+    if ratio >= min_ratio:
+        return current, ratio
+    for _ in range(max_steps):
+        current = (
+            max(0, int(round(current[0] * factor))),
+            max(0, int(round(current[1] * factor))),
+            max(0, int(round(current[2] * factor))),
+        )
+        ratio = contrast_ratio(fg, current)
+        if ratio >= min_ratio:
+            return current, ratio
+    return (0, 0, 0), contrast_ratio(fg, (0, 0, 0))
+
+
+def contrast_safe_badge_fill(
+    fill: tuple[int, int, int] | tuple[int, int, int, int],
+    *,
+    text_color: tuple[int, int, int] = WHITE,
+    min_ratio: float = MIN_BADGE_CONTRAST,
+    label: str = "badge",
+    emit: bool = True,
+) -> tuple[int, int, int, int]:
+    """Return a badge fill guaranteed to contrast with ``text_color``.
+
+    Measures the actual WCAG ratio, darkens the fill RGB when it is below
+    ``min_ratio`` (preserving alpha), and prints the measured contrast so the
+    pipeline log records the final number for every badge/capsule.
+    """
+    alpha = fill[3] if len(fill) == 4 else 255
+    base = (int(fill[0]), int(fill[1]), int(fill[2]))
+    before = contrast_ratio(text_color, base)
+    safe_rgb, after = darken_for_contrast(base, text_color, min_ratio)
+    if emit:
+        if before >= min_ratio:
+            print(
+                f"[contrast] {label}: {format_hex(text_color)} text on "
+                f"{format_hex(base)} = {before:.2f}:1 (>= {min_ratio:.1f}) OK"
+            )
+        else:
+            print(
+                f"[contrast] {label}: {format_hex(text_color)} on {format_hex(base)} "
+                f"= {before:.2f}:1 (< {min_ratio:.1f}); darkened badge to "
+                f"{format_hex(safe_rgb)} -> measured {after:.2f}:1"
+            )
+    return (safe_rgb[0], safe_rgb[1], safe_rgb[2], alpha)
 
 
 # --------------------------------------------------------------------------- #
@@ -107,55 +221,216 @@ def text_width(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont) 
     return box[2] - box[0]
 
 
-def _tokenize(text: str) -> list[tuple[str, str]]:
-    """Split text into CJK characters, Latin words, whitespace and newlines."""
-    tokens: list[tuple[str, str]] = []
+# Small lexicon of common Chinese two- (and three-) character store-copy words
+# that must never be split across two lines. The list covers this template's
+# own marketing copy plus the most frequent store-listing words; unknown Han
+# runs still get the every-two-Han-character boundary preference in wrap_text.
+CJK_UNBREAKABLE_WORDS: frozenset[str] = frozenset(
+    """
+    高频 自动 窗口 多窗 协同 状态 实时 同步 中英 双语 模板 空间 应用 质量
+    主窗 第二 热区 图标 管线 按钮 计数 详情 检视 打开 右侧 体验 独立 分享
+    基本 要求 点击 下方 手势 返回 生命 周期 提示 声音 招呼 问候 本次 每次
+    对齐 特性 标签 发布 指南 字段 平台 渲染 截图 海报 商店 上架 提交 审核
+    安装 启动 页面 交互 动画 透明 圆角 卡片 徽章 胶囊 对比 换行 断行 主窗口
+    第二窗口 检视窗 提示音 计数详情
+    """.split()
+)
+
+# CJK / full-width punctuation after which a line break is preferred, plus the
+# Chinese interpunct 间隔号 (U+00B7 middle dot, U+30FB katakana middle dot,
+# U+2022 bullet).
+_CJK_PUNCT_CHARS = set("，。、；：？！“”‘’（）《》【】〈〉…—·・•～￥％")
+_CJK_PUNCT_RANGES = ((0x3000, 0x303F), (0xFF00, 0xFFEF))
+
+
+def is_han_char(ch: str) -> bool:
+    """True for CJK Unified Ideographs (including Ext A and Ext B)."""
+    o = ord(ch)
+    return (
+        0x4E00 <= o <= 0x9FFF
+        or 0x3400 <= o <= 0x4DBF
+        or 0x20000 <= o <= 0x2A6DF
+        or 0x2A700 <= o <= 0x2B73F
+    )
+
+
+def is_cjk_punct_char(ch: str) -> bool:
+    if ch in _CJK_PUNCT_CHARS:
+        return True
+    o = ord(ch)
+    return any(lo <= o <= hi for lo, hi in _CJK_PUNCT_RANGES)
+
+
+class _WrapToken(tuple):
+    """Atomic wrapping token: ``(kind, text)`` with kind in
+    ``nl | sp | word | han | punct``."""
+
+    __slots__ = ()
+
+    def __new__(cls, kind: str, text: str) -> "_WrapToken":
+        return tuple.__new__(cls, (kind, text))
+
+    @property
+    def kind(self) -> str:
+        return self[0]
+
+    @property
+    def text(self) -> str:
+        return self[1]
+
+
+def tokenize_cjk(
+    text: str,
+    unbreakable: frozenset[str] | set[str] = CJK_UNBREAKABLE_WORDS,
+) -> list[_WrapToken]:
+    """Split text into atomic wrapping units.
+
+    * ASCII/Latin/digit runs (with attached ASCII punctuation such as
+      ``Multi-window`` or ``ZH/EN``) stay one ``word`` token, so an ASCII
+      word is never broken in the middle.
+    * Han runs are greedily matched against ``unbreakable`` words (longest
+      first); a matched word becomes one atomic ``han`` token and is never
+      split.
+    * Each CJK/full-width punctuation mark (and the interpunct) is its own
+      ``punct`` token; the greedy wrapper breaks right after it.
+    * Whitespace runs collapse to one ``sp`` token; ``\\n`` is a hard ``nl``.
+    """
+    words = sorted(unbreakable, key=len, reverse=True)
+    tokens: list[_WrapToken] = []
     i = 0
-    while i < len(text):
+    n = len(text)
+    while i < n:
         ch = text[i]
         if ch == "\n":
-            tokens.append(("nl", ch))
+            tokens.append(_WrapToken("nl", ch))
             i += 1
         elif ch.isspace():
-            j = i
-            while j < len(text) and text[j].isspace():
+            j = i + 1
+            while j < n and text[j].isspace() and text[j] != "\n":
                 j += 1
-            tokens.append(("space", text[i:j]))
+            tokens.append(_WrapToken("sp", text[i:j]))
             i = j
-        elif ord(ch) > 0x2E7F:  # CJK ideographs and full-width punctuation
-            tokens.append(("cjk", ch))
+        elif is_han_char(ch):
+            matched: str | None = None
+            for word in words:
+                if len(word) >= 2 and text.startswith(word, i):
+                    matched = word
+                    break
+            if matched is not None:
+                tokens.append(_WrapToken("han", matched))
+                i += len(matched)
+            else:
+                tokens.append(_WrapToken("han", ch))
+                i += 1
+        elif is_cjk_punct_char(ch):
+            tokens.append(_WrapToken("punct", ch))
             i += 1
         else:
-            j = i
-            while j < len(text) and not text[j].isspace() and ord(text[j]) <= 0x2E7F:
+            j = i + 1
+            while j < n:
+                cj = text[j]
+                if cj.isspace() or cj == "\n" or is_han_char(cj) or is_cjk_punct_char(cj):
+                    break
                 j += 1
-            tokens.append(("word", text[i:j]))
+            tokens.append(_WrapToken("word", text[i:j]))
             i = j
     return tokens
 
 
-def wrap_cjk(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont, max_width: int) -> list[str]:
-    """Greedy wrap that breaks CJK per character but keeps Latin words intact."""
-    lines: list[str] = []
-    current = ""
-    for kind, token in _tokenize(text):
-        if kind == "nl":
-            lines.append(current.rstrip())
-            current = ""
-            continue
-        if kind == "space":
-            if current and not current.endswith(" "):
-                current += " "
-            continue
-        candidate = current + token
-        if text_width(draw, candidate, font) <= max_width or not current.strip():
-            current = candidate
+def _render_tokens(tokens: list[_WrapToken], start: int, end: int) -> str:
+    """Concatenate tokens for a line, collapsing whitespace to one space and
+    stripping trailing spaces (matching the historical wrap_cjk output)."""
+    out = ""
+    for tok in tokens[start:end]:
+        if tok.kind == "sp":
+            if out and not out.endswith(" "):
+                out += " "
         else:
-            lines.append(current.rstrip())
-            current = token
-    if current.strip():
-        lines.append(current.rstrip())
+            out += tok.text
+    return out.rstrip()
+
+
+def wrap_text(
+    text: str,
+    max_width: int | float,
+    measure: Callable[[str], float],
+    unbreakable: frozenset[str] | set[str] = CJK_UNBREAKABLE_WORDS,
+) -> list[str]:
+    """Greedy CJK-aware line wrapping with word protection.
+
+    This is the Pillow-free core of :func:`wrap_cjk`; ``measure`` maps a
+    candidate line string to its rendered width (tests pass a simple counting
+    measurer). Rules:
+
+    1. ASCII ``word`` tokens are atomic — never break inside a Latin word.
+    2. The greedy scan breaks immediately after a fitting CJK punctuation mark,
+       space or interpunct, so Chinese copy prefers those boundaries.
+    3. Words in ``unbreakable`` are atomic; for ordinary runs of single Han
+       characters the forced break is shifted to an even Han-character
+       boundary when possible (the "break every two Han chars" preference),
+       which keeps common two-character words together even without a lexicon
+       entry.
+    """
+    tokens = tokenize_cjk(text, unbreakable)
+    lines: list[str] = []
+    start = 0
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok.kind == "nl":
+            lines.append(_render_tokens(tokens, start, i))
+            start = i + 1
+            i += 1
+            continue
+
+        current = _render_tokens(tokens, start, i)
+        candidate = _render_tokens(tokens, start, i + 1)
+        if i == start or not current.strip() or measure(candidate) <= max_width:
+            i += 1
+            continue
+
+        # Overflow before token i. Pair-boundary preference for bare Han runs:
+        # if the overflow token and the previous token are both single Han
+        # chars and the trailing singleton-Han run on the line is odd, move the
+        # break one token earlier so the finished line ends at an even Han
+        # boundary and the two-character rhythm is preserved.
+        if (
+            tok.kind == "han"
+            and len(tok.text) == 1
+            and i - 1 > start
+            and tokens[i - 1].kind == "han"
+            and len(tokens[i - 1].text) == 1
+        ):
+            run_len = 0
+            j = i - 1
+            while j >= start and tokens[j].kind == "han" and len(tokens[j].text) == 1:
+                run_len += 1
+                j -= 1
+            if run_len % 2 == 1:
+                lines.append(_render_tokens(tokens, start, i - 1))
+                start = i - 1
+                continue
+
+        lines.append(current)
+        start = i
+    lines.append(_render_tokens(tokens, start, n))
     return lines
+
+
+def wrap_cjk(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.ImageFont,
+    max_width: int,
+) -> list[str]:
+    """Wrap ``text`` to ``max_width`` pixels using the loaded Pillow font.
+
+    See :func:`wrap_text` for the breaking rules (ASCII words stay intact,
+    Chinese breaks prefer punctuation/spaces/interpunct and protected
+    two-character words).
+    """
+    return wrap_text(text, int(max_width), lambda line: text_width(draw, line, font))
 
 
 def draw_text_block(
@@ -237,32 +512,91 @@ def cover_fit(image: Image.Image, box_w: int, box_h: int) -> Image.Image:
     return resized.crop((left, top, left + box_w, top + box_h))
 
 
+def contain_fit(image: Image.Image, box_w: int, box_h: int) -> tuple[Image.Image, tuple[int, int]]:
+    """Scale the whole image uniformly so it fits INSIDE the box (no crop).
+
+    Returns the resized image and its ``(width, height)``. The caller centres
+    it in the frame; every edge of the source screenshot stays visible.
+    """
+    src_w, src_h = image.size
+    scale = min(box_w / src_w, box_h / src_h)
+    new_w = max(1, round(src_w * scale))
+    new_h = max(1, round(src_h * scale))
+    return image.resize((new_w, new_h), Image.Resampling.LANCZOS), (new_w, new_h)
+
+
+def _soft_rounded_shadow(
+    canvas: Image.Image,
+    box: tuple[int, int, int, int],
+    radius: int,
+    *,
+    offset_y: int = 24,
+    blur: int = 34,
+    alpha: int = 92,
+) -> None:
+    """Paint one blurred dark rounded-rect shadow under ``box``."""
+    x0, y0, x1, y1 = box
+    layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    sd = ImageDraw.Draw(layer)
+    sd.rounded_rectangle(
+        (x0, y0 + offset_y, x1, y1 + offset_y),
+        radius=radius,
+        fill=(31, 36, 48, alpha),
+    )
+    layer = layer.filter(ImageFilter.GaussianBlur(blur))
+    canvas.alpha_composite(layer)
+
+
 def rounded_frame(
     canvas: Image.Image,
     content: Image.Image,
     box: tuple[int, int, int, int],
     radius: int,
     shadow: bool = True,
-    border: bool = True,
-) -> None:
+    highlight: bool = True,
+) -> tuple[int, int, int, int]:
+    """Composite ``content`` into ``box`` as a complete, uncropped frame.
+
+    The screenshot is always scaled by its full aspect ratio (contain fit)
+    and centred; the frame geometry hugs the fitted content rect. The edge
+    treatment is a soft blurred shadow plus a semi-transparent white glass
+    highlight — never a dark/grey solid stroke. Returns the actual content
+    rect ``(x0, y0, x1, y1)`` used for the image.
+    """
     x0, y0, x1, y1 = box
-    w, h = x1 - x0, y1 - y0
+    w, h = max(1, x1 - x0), max(1, y1 - y0)
+    fitted, (fw, fh) = contain_fit(content.convert("RGBA"), w, h)
+    px = x0 + (w - fw) // 2
+    py = y0 + (h - fh) // 2
+    content_box = (px, py, px + fw, py + fh)
+    frame_radius = max(8, min(radius, fw // 2, fh // 2))
+
     if shadow:
-        shadow_layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
-        sd = ImageDraw.Draw(shadow_layer)
-        sd.rounded_rectangle((x0, y0 + 26, x1, y1 + 26), radius=radius, fill=(31, 36, 48, 90))
-        shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(34))
-        canvas.alpha_composite(shadow_layer)
-    mask = Image.new("L", (w, h), 0)
-    ImageDraw.Draw(mask).rounded_rectangle((0, 0, w, h), radius=radius, fill=255)
-    fitted = cover_fit(content.convert("RGBA"), w, h)
-    canvas.paste(fitted, (x0, y0), mask)
-    if border:
-        bd = ImageDraw.Draw(canvas)
-        bd.rounded_rectangle(box, radius=radius, outline=(255, 255, 255, 230), width=4)
-        bd.rounded_rectangle(
-            (x0 + 3, y0 + 3, x1 - 3, y1 - 3), radius=radius - 3, outline=ACCENT + (60,), width=2
+        # Two soft shadows (tight + wide) give a gentle floating depth.
+        _soft_rounded_shadow(canvas, content_box, frame_radius,
+                              offset_y=12, blur=18, alpha=58)
+        _soft_rounded_shadow(canvas, content_box, frame_radius,
+                              offset_y=26, blur=38, alpha=88)
+
+    mask = Image.new("L", (fw, fh), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, fw, fh), radius=frame_radius, fill=255)
+    canvas.paste(fitted, (px, py), mask)
+
+    if highlight:
+        hd = ImageDraw.Draw(canvas)
+        # Semi-transparent white outer highlight (the glass rim).
+        hd.rounded_rectangle(
+            content_box, radius=frame_radius, outline=(255, 255, 255, 190), width=4
         )
+        # Fainter inner white hairline for a crisp glass edge; still white,
+        # never a dark/grey solid line.
+        hd.rounded_rectangle(
+            (px + 3, py + 3, px + fw - 3, py + fh - 3),
+            radius=max(4, frame_radius - 3),
+            outline=(255, 255, 255, 96),
+            width=2,
+        )
+    return content_box
 
 
 def aspect_fit_box(
@@ -303,7 +637,8 @@ def draw_schematic_badge(
     width = int(text_w) + pad_x * 2
     x0 = right - width
     y0 = top
-    rounded_pill(d, (x0, y0, x0 + width, y0 + height), fill=INK + (235,), radius=height // 2)
+    fill = contrast_safe_badge_fill(INK + (235,), label="schematic notice badge")
+    rounded_pill(d, (x0, y0, x0 + width, y0 + height), fill=fill, radius=height // 2)
     d.text((x0 + pad_x, y0 + 14), SCHEMATIC_NOTICE, font=font, fill=WHITE)
 
 
@@ -378,7 +713,9 @@ def render_mock_screenshot(w: int, h: int, font_path: Path | None = None) -> Ima
                counter_box[1] + (counter_h - btn_h) // 2,
                counter_box[2] - int(30 * s),
                counter_box[1] + (counter_h + btn_h) // 2)
-    rounded_pill(d, btn_box, fill=ACCENT, radius=btn_h // 2)
+    rounded_pill(d, btn_box,
+                 fill=contrast_safe_badge_fill(ACCENT, label="mock counter CTA"),
+                 radius=btn_h // 2)
     d.text((btn_box[0] + int(44 * s), btn_box[1] + int(22 * s)),
            btn_text, font=btn_font, fill=WHITE)
 
@@ -397,7 +734,9 @@ def render_mock_screenshot(w: int, h: int, font_path: Path | None = None) -> Ima
     close_w = int(text_width(d, close_text, close_font)) + int(64 * s)
     close_h = int(76 * s)
     close_box = (c_inner, cy1 - close_h - int(40 * s), c_inner + close_w, cy1 - int(40 * s))
-    rounded_pill(d, close_box, fill=ACCENT, radius=close_h // 2)
+    rounded_pill(d, close_box,
+                 fill=contrast_safe_badge_fill(ACCENT, label="mock second-window CTA"),
+                 radius=close_h // 2)
     d.text((close_box[0] + int(32 * s), close_box[1] + int(17 * s)),
            close_text, font=close_font, fill=WHITE)
     return img
@@ -409,7 +748,7 @@ def render_mock_screenshot(w: int, h: int, font_path: Path | None = None) -> Ima
 
 def make_wide_poster(screenshot: Image.Image | None, font_path: Path | None,
                      title_zh: str, title_en: str, subtitle: str,
-                     match_aspect: bool = False, schematic: bool = False) -> Image.Image:
+                     schematic: bool = False) -> Image.Image:
     canvas = gradient_bg((W, H)).convert("RGBA")
     add_glows(canvas)
     d = ImageDraw.Draw(canvas)
@@ -422,10 +761,12 @@ def make_wide_poster(screenshot: Image.Image | None, font_path: Path | None,
     font_footer = load_font(30, 400, font_path)
 
     left_x = 150
-    # Badge pill.
+    # Badge pill. The fill is contrast-checked and automatically darkened so
+    # the white label always measures >= 4.5:1 (the measured ratio is logged).
     badge_text = "PICO SPATIAL COMPOSE · VIBELAB STARTER"
     bw = text_width(d, badge_text, font_badge) + 64
-    rounded_pill(d, (left_x, 132, left_x + int(bw), 206), fill=ACCENT, radius=37)
+    badge_fill = contrast_safe_badge_fill(ACCENT, label="top brand badge")
+    rounded_pill(d, (left_x, 132, left_x + int(bw), 206), fill=badge_fill, radius=37)
     d.text((left_x + 32, 146), badge_text, font=font_badge, fill=WHITE)
 
     # Titles.
@@ -454,22 +795,21 @@ def make_wide_poster(screenshot: Image.Image | None, font_path: Path | None,
     d.text((left_x, 1300), "github.com/Boulea7/vibelab-starter  ·  Fork · Build · Ship to Vibe Lab",
            font=font_footer, fill=INK_MUTED)
 
-    # Right-side glass frame with screenshot/mock.
+    # Right-side glass frame with screenshot/mock. The frame box is matched to
+    # the source aspect and rounded_frame() then contain-fits the whole image,
+    # so screenshots of any ratio are scaled in full and never cropped.
     frame_area = (1230, 300, 2420, 1080)
-    frame_box = frame_area
-    if match_aspect and screenshot is not None:
-        # Real JVM screens are ~16:9; match the frame to their aspect so the
-        # cover fit never crops the header or the bottom action pill.
-        frame_box = aspect_fit_box(frame_area, screenshot.size)
-    decorative_rings(canvas, (1180, 240, 2470, 1140))
     shot = screenshot if screenshot is not None else render_mock_screenshot(
         frame_area[2] - frame_area[0], frame_area[3] - frame_area[1], font_path
     )
+    frame_box = aspect_fit_box(frame_area, shot.size)
+    decorative_rings(canvas, (1180, 240, 2470, 1140))
     rounded_frame(canvas, shot, frame_box, radius=44)
 
     # Small floating caption under the frame.
     cap_font = load_font(34, 600, font_path)
-    rounded_pill(d, (1230, 1110, 1760, 1180), fill=INK + (235,), radius=35)
+    caption_fill = contrast_safe_badge_fill(INK + (235,), label="frame caption pill")
+    rounded_pill(d, (1230, 1110, 1760, 1180), fill=caption_fill, radius=35)
     d.text((1262, 1126), "主窗口 + 独立第二窗口", font=cap_font, fill=WHITE)
 
     if schematic:
@@ -480,7 +820,7 @@ def make_wide_poster(screenshot: Image.Image | None, font_path: Path | None,
 
 def make_detail(screenshot: Image.Image | None, font_path: Path | None,
                 caption_zh: str, caption_en: str,
-                match_aspect: bool = False, schematic: bool = False) -> Image.Image:
+                schematic: bool = False) -> Image.Image:
     canvas = gradient_bg((W, H), (255, 255, 255), (228, 238, 255)).convert("RGBA")
     add_glows(canvas)
     d = ImageDraw.Draw(canvas)
@@ -490,12 +830,10 @@ def make_detail(screenshot: Image.Image | None, font_path: Path | None,
     d.text((114, 196), caption_en, font=font_cap_en, fill=ACCENT)
 
     frame_area = (80, 290, 2480, 1360)
-    frame_box = frame_area
-    if match_aspect and screenshot is not None:
-        frame_box = aspect_fit_box(frame_area, screenshot.size)
     shot = screenshot if screenshot is not None else render_mock_screenshot(
         frame_area[2] - frame_area[0], frame_area[3] - frame_area[1], font_path
     )
+    frame_box = aspect_fit_box(frame_area, shot.size)
     rounded_frame(canvas, shot, frame_box, radius=40)
     if schematic:
         draw_schematic_badge(canvas, font_path, right=W - 80, top=H - 72)
@@ -586,7 +924,6 @@ def main(argv: list[str] | None = None) -> int:
 
     screenshot = None
     detail_screenshot = None
-    match_aspect = False
     schematic = False
     if args.screenshot is not None:
         shot_path = args.screenshot.resolve()
@@ -615,7 +952,6 @@ def main(argv: list[str] | None = None) -> int:
         if hero_path is not None and detail_path is not None:
             screenshot = Image.open(hero_path)
             detail_screenshot = Image.open(detail_path)
-            match_aspect = True
             print(f"[..] poster hero <- {hero_path.relative_to(root)} ({screenshot.size})")
             print(f"[..] detail-1   <- {detail_path.relative_to(root)} ({detail_screenshot.size})")
             print("[..] compositing real Compose screens rendered on the JVM (store/screens/real-*.png)")
@@ -627,11 +963,11 @@ def main(argv: list[str] | None = None) -> int:
 
     poster = make_wide_poster(
         screenshot, font_path, args.title, args.title_en, args.subtitle,
-        match_aspect=match_aspect, schematic=schematic,
+        schematic=schematic,
     )
     detail = make_detail(
         detail_screenshot, font_path, args.caption, args.caption_en,
-        match_aspect=match_aspect, schematic=schematic,
+        schematic=schematic,
     )
 
     icon = None

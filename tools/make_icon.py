@@ -30,17 +30,23 @@ tools/spatial-lint SP-PXRC-R1001 and the starter checker).
 The default composition is the simpler three-element layout proven by the
 cloudbreath-xr icon fix (commit b49d7bd): the R1001 circle background is
 unchanged, the old crisp orbit ring + near-white plate stack is gone, and a
-single glass card in the brand accent is the only frame. The front mark is
-auto-fitted to that card: its alpha >= 128 bounding box is scaled to at most
-70% of the card width and 70% of the card height and centered, leaving at
-least 15% padding on every side (the composition rule is >= 12%).
+single glass card in the brand accent is the only frame. The card shape is
+chosen from CARD_PRESETS by the front mark's alpha >= 128 bounding-box aspect
+ratio: the wide 576x392 landscape card for wide marks and the near-square
+584x544 card for square-ish subjects (a square mark used to be height-shrunk
+inside the fixed landscape card). The front mark is auto-fitted to the chosen
+card: its bounding box is scaled to at most 70% of the card width and 70% of
+the card height and centered, leaving at least 15% padding on every side (the
+composition rule is >= 12%).
 
 The source PNG is the artwork for the front layer; it is no longer used
 verbatim. ``fit_mark_to_card()`` crops its alpha >= 128 bounding box, scales
 it to the 70% card box and recentres it on the card before it is saved as
-icon_3d_layer_2.png. ``--check`` re-measures the generated layer_2 against
-CARD_BOX and FAILs when any side padding is below 8% (including a touched or
-overflowing edge), WARNs for the 8%-12% band, and prints every measured number.
+icon_3d_layer_2.png. ``--check`` detects the card geometry baked into
+icon_3d_layer_1.png (aspect-matched to a preset) and re-measures the generated
+layer_2 against that card, FAILing when any side padding is below 8%
+(including a touched or overflowing edge), WARNs for the 8%-12% band, and
+prints every measured number.
 For the cleanest hand-made source use a 1024x1024 transparent PNG with the
 mark already centered; the auto-fit also handles full-bleed or oversized art.
 
@@ -64,6 +70,7 @@ import io
 import math
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 try:
     from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps
@@ -84,12 +91,40 @@ CIRCLE_R = SIZE / 2.0 - 0.5  # 511.5
 ICON_JPG_MAX_BYTES = 4 * 1024 * 1024
 ASSET_MAX_BYTES = 5 * 1024 * 1024
 
-# Single brand-accent glass card built as icon_3d_layer_1 (the only frame; the
-# old orbit ring + white plate were removed). Box is (x0, y0, x1, y1) on the
-# 1024 canvas: 576 x 392, centred at (512, 512). This geometry is the contract
-# shared by the generator, the auto-fit and `--check` margin measurement.
-CARD_BOX: tuple[float, float, float, float] = (224, 316, 800, 708)
-CARD_RADIUS = 100
+# Card presets. The pipeline picks the preset whose aspect ratio best matches
+# the front mark's alpha>=128 bounding box, so a square subject no longer gets
+# squeezed into the fixed 576x392 landscape card (where a square mark could
+# only use 70% of the card height and looked small). Every preset still feeds
+# the same fit policy: the mark is scaled to <= 70% of each card dimension and
+# centred, which leaves >= 15% padding per side (the checker PASS line is
+# >= 12%).
+#
+# The landscape preset is the historical contract: Box is (x0, y0, x1, y1) on
+# the 1024 canvas: 576 x 392, centred at (512, 512). CARD_BOX / CARD_RADIUS
+# remain the landscape defaults for backward compatibility with callers and
+# tests that pass an explicit box.
+class CardPreset(NamedTuple):
+    name: str
+    box: tuple[float, float, float, float]
+    radius: int
+
+
+CARD_PRESETS: tuple[CardPreset, ...] = (
+    CardPreset(
+        "landscape-576x392",
+        (224.0, 316.0, 800.0, 708.0),  # 576 x 392, centre (512, 512)
+        100,
+    ),
+    CardPreset(
+        "near-square-584x544",
+        (220.0, 240.0, 804.0, 784.0),  # 584 x 544, centre (512, 512)
+        120,
+    ),
+)
+
+# Backward-compatible default card (the landscape preset).
+CARD_BOX: tuple[float, float, float, float] = CARD_PRESETS[0].box
+CARD_RADIUS = CARD_PRESETS[0].radius
 
 # Front-mark fit / margin policy. The mark's alpha >= ALPHA_BBOX_THRESHOLD
 # bounding box is scaled to at most MARK_FIT_FRACTION of each card dimension
@@ -101,6 +136,54 @@ ALPHA_BBOX_THRESHOLD = 128
 MARK_FIT_FRACTION = 0.70
 MARGIN_FAIL_FRACTION = 0.08
 MARGIN_WARN_FRACTION = 0.12
+
+
+def card_aspect(card_box: tuple[float, float, float, float]) -> float:
+    x0, y0, x1, y1 = card_box
+    return (x1 - x0) / max(1.0, y1 - y0)
+
+
+def aspect_distance(mark_aspect: float, card_box: tuple[float, float, float, float]) -> float:
+    """Log-ratio distance between mark and card aspect ratios (0 = exact match)."""
+    return abs(math.log(card_aspect(card_box) / max(1e-6, mark_aspect)))
+
+
+def select_card_preset(
+    mark_bbox: tuple[int, int, int, int],
+    presets: tuple[CardPreset, ...] = CARD_PRESETS,
+) -> CardPreset:
+    """Choose the card preset whose aspect ratio best matches ``mark_bbox``.
+
+    Matching aspects let the 70% fit constrain both dimensions at once, so the
+    mark is as large as the padding policy allows instead of being shrunk by a
+    mismatched card. Ties keep the first (landscape) preset.
+    """
+    mx0, my0, mx1, my1 = mark_bbox
+    mark_ar = max(1, mx1 - mx0) / max(1, my1 - my0)
+    return min(presets, key=lambda preset: aspect_distance(mark_ar, preset.box))
+
+
+def match_card_preset_for_layer(
+    layer1: Image.Image,
+) -> tuple[CardPreset, tuple[float, float, float, float], str]:
+    """Identify the card geometry baked into a generated layer_1 PNG.
+
+    The card fill is opaque (alpha 255) while the drop shadow peaks below the
+    alpha>=128 threshold, so :func:`alpha_bbox` returns the card's rasterised
+    box. Its aspect is matched to a preset; for custom geometry the measured
+    bbox is returned as a float box with kind ``custom``.
+    """
+    bbox = alpha_bbox(layer1)
+    if bbox is None:
+        return CARD_PRESETS[0], CARD_BOX, "unknown"
+    preset = select_card_preset(bbox)
+    detected_ar = (bbox[2] - bbox[0]) / max(1, bbox[3] - bbox[1])
+    if aspect_distance(detected_ar, preset.box) <= 0.02:
+        return preset, preset.box, preset.name
+    measured: tuple[float, float, float, float] = (
+        float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
+    )
+    return preset, measured, "custom"
 
 
 # --------------------------------------------------------------------------- #
@@ -319,21 +402,25 @@ def build_background_layer(accent: tuple[int, int, int]) -> Image.Image:
     return layer
 
 
-def build_card_layer(accent: tuple[int, int, int]) -> Image.Image:
+def build_card_layer(
+    accent: tuple[int, int, int],
+    card_box: tuple[float, float, float, float] = CARD_BOX,
+    card_radius: int = CARD_RADIUS,
+) -> Image.Image:
     """icon_3d_layer_1: the single brand-accent glass card (the only frame).
 
     The earlier design stacked a crisp orbit ring *and* a near-white rounded
     plate on top of the opaque circle background (three nested frames), and the
     front mark often overflowed the plate. The ring is gone; this one glass
-    card is the sole container. Its geometry is CARD_BOX (576x392 at
-    (224,316)-(800,708)); the front mark is auto-fitted to <= 70% of that box
-    with >= 15% padding per side.
+    card is the sole container. Its geometry defaults to CARD_BOX (576x392 at
+    (224,316)-(800,708)); the aspect-aware pipeline may pass the near-square
+    preset (584x544). The front mark is auto-fitted to <= 70% of the box with
+    >= 15% padding per side.
     """
     layer = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
 
-    x0, y0, x1, y1 = CARD_BOX
-    card_radius = CARD_RADIUS
-    card_mask = rounded_rect_mask(CARD_BOX, card_radius)
+    x0, y0, x1, y1 = card_box
+    card_mask = rounded_rect_mask(card_box, card_radius)
 
     # Soft deep-blue drop shadow (blurred alpha mask; never a solid outline).
     shadow_mask = Image.new("L", (SIZE, SIZE), 0)
@@ -396,10 +483,10 @@ def build_card_layer(accent: tuple[int, int, int]) -> Image.Image:
 
     # Light glass rims only (white / pale-blue low-alpha strokes; no dark line).
     cd = ImageDraw.Draw(card)
-    cd.rounded_rectangle(CARD_BOX, radius=card_radius, outline=(255, 255, 255, 215), width=4)
+    cd.rounded_rectangle(card_box, radius=card_radius, outline=(255, 255, 255, 215), width=4)
     cd.rounded_rectangle(
         (x0 + 8, y0 + 8, x1 - 8, y1 - 8),
-        radius=card_radius - 7,
+        radius=max(4, card_radius - 7),
         outline=(201, 216, 255, 120),
         width=2,
     )
@@ -740,8 +827,21 @@ def run_pipeline(root: Path, source_path: Path, accent: tuple[int, int, int]) ->
 
     print(f"[..] source: {source_path}")
     source_layer = load_source_layer(source_path)
+    source_bbox = alpha_bbox(source_layer)
+    if source_bbox is None:
+        print("[FAIL] source mark has no pixels with alpha >= 128")
+        return 1
+    preset = select_card_preset(source_bbox)
+    card_box = preset.box
+    card_radius = preset.radius
+    print(
+        f"[..] card shape selected: {preset.name} "
+        f"({card_box[2] - card_box[0]:g}x{card_box[3] - card_box[1]:g} card; "
+        f"mark alpha>=128 bbox {source_bbox[2] - source_bbox[0]}x"
+        f"{source_bbox[3] - source_bbox[1]})"
+    )
     try:
-        source_layer, fit_plan = fit_mark_to_card(source_layer)
+        source_layer, fit_plan = fit_mark_to_card(source_layer, card_box)
     except ValueError as exc:
         print(f"[FAIL] {exc}")
         return 1
@@ -753,10 +853,10 @@ def run_pipeline(root: Path, source_path: Path, accent: tuple[int, int, int]) ->
         f"-> scale {fit_plan['scale']:.3f}, placed bbox {fp} "  # type: ignore[operator]
         f"({fit_plan['target_size'][0]}x{fit_plan['target_size'][1]}px)"  # type: ignore[index]
     )
-    for line in format_margin_report(fp, fm, fit_plan["status"]):  # type: ignore[arg-type]
+    for line in format_margin_report(fp, fm, fit_plan["status"], card_box):  # type: ignore[arg-type]
         print(f"[fit]  {line}")
     background = build_background_layer(accent)
-    card = build_card_layer(accent)
+    card = build_card_layer(accent, card_box, card_radius)
 
     # Canonical suffix convention: _0 = opaque background (R1001 redline layer),
     # _1 = single brand glass card, _2 = auto-fitted front mark.
@@ -821,9 +921,9 @@ def run_pipeline(root: Path, source_path: Path, accent: tuple[int, int, int]) ->
         print("[FAIL] icon_3d_layer_2.png: no alpha >= 128 mark pixels")
         margin_ok = False
     else:
-        saved_margins = side_margins(saved_bbox)
+        saved_margins = side_margins(saved_bbox, card_box)
         saved_status = margin_status(saved_margins)
-        for line in format_margin_report(saved_bbox, saved_margins, saved_status):
+        for line in format_margin_report(saved_bbox, saved_margins, saved_status, card_box):
             print(f"[margin] {line}")
         if saved_status == "FAIL":
             margin_ok = False
@@ -886,6 +986,21 @@ def run_icon_check(root: Path) -> int:
                     print(f"[FAIL] {name} size {im.size} != {(SIZE, SIZE)}")
                     failures += 1
 
+    layer1 = drawable / "icon_3d_layer_1.png"
+    card_box: tuple[float, float, float, float] = CARD_BOX
+    card_kind = CARD_PRESETS[0].name
+    if layer1.exists():
+        with Image.open(layer1) as im:
+            if im.size == (SIZE, SIZE):
+                _preset, card_box, card_kind = match_card_preset_for_layer(
+                    im.convert("RGBA")
+                )
+        print(
+            f"[card]   layer_1 card shape: {card_kind} "
+            f"(box {card_box[0]:g},{card_box[1]:g}..{card_box[2]:g},{card_box[3]:g}; "
+            f"{card_box[2] - card_box[0]:g}x{card_box[3] - card_box[1]:g})"
+        )
+
     layer2 = drawable / "icon_3d_layer_2.png"
     if layer2.exists():
         with Image.open(layer2) as im:
@@ -895,9 +1010,9 @@ def run_icon_check(root: Path) -> int:
             print(f"[FAIL] {layer2.name}: no pixels with alpha >= {ALPHA_BBOX_THRESHOLD}")
             failures += 1
         else:
-            margins = side_margins(bbox, CARD_BOX)
+            margins = side_margins(bbox, card_box)
             status = margin_status(margins)
-            for line in format_margin_report(bbox, margins, status):
+            for line in format_margin_report(bbox, margins, status, card_box):
                 print(f"[margin] {line}")
             if status == "FAIL":
                 failures += 1

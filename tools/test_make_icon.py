@@ -301,6 +301,153 @@ class IconCheckCliTests(unittest.TestCase):
 
 
 @unittest.skipUnless(HAS_PIL, "Pillow 未安装；按 store/README.md 建 .venv 并安装 pillow 后运行")
+class CardPresetSelectionTests(unittest.TestCase):
+    def test_square_mark_selects_near_square_card(self) -> None:
+        # 模板内置四角星光的 alpha>=128 bbox 恰为 352x352（近方形）。
+        preset = mi.select_card_preset((336, 336, 688, 688))
+        self.assertEqual(preset.name, "near-square-584x544")
+        self.assertEqual(preset.box, (220.0, 240.0, 804.0, 784.0))
+        self.assertEqual(
+            (preset.box[2] - preset.box[0], preset.box[3] - preset.box[1]),
+            (584.0, 544.0),
+        )
+        self.assertEqual(preset.radius, 120)
+
+    def test_wide_mark_selects_landscape_card(self) -> None:
+        # 824 x 124 的宽扁标记仍选横向 576x392。
+        preset = mi.select_card_preset((100, 450, 924, 574))
+        self.assertEqual(preset.name, "landscape-576x392")
+        self.assertEqual(preset.box, mi.CARD_BOX)
+
+    def test_portrait_mark_prefers_near_square_preset(self) -> None:
+        preset = mi.select_card_preset((300, 100, 600, 800))  # 300x700
+        self.assertEqual(preset.name, "near-square-584x544")
+
+    def test_preset_boxes_are_centred_and_inside_circle(self) -> None:
+        for preset in mi.CARD_PRESETS:
+            x0, y0, x1, y1 = preset.box
+            self.assertAlmostEqual((x0 + x1) / 2.0, mi.SIZE / 2.0, delta=0.01)
+            self.assertAlmostEqual((y0 + y1) / 2.0, mi.SIZE / 2.0, delta=0.01)
+            for cx, cy in ((x0, y0), (x1, y0), (x0, y1), (x1, y1)):
+                dist = ((cx - mi.CENTER) ** 2 + (cy - mi.CENTER) ** 2) ** 0.5
+                self.assertLessEqual(dist, mi.CIRCLE_R, msg=preset.name)
+
+    def test_near_square_fit_still_guarantees_70_percent_and_12_percent(self) -> None:
+        plan = mi.compute_fit_plan((336, 336, 688, 688), mi.CARD_PRESETS[1].box)
+        tw, th = plan["target_size"]
+        self.assertLessEqual(tw, 584 * mi.MARK_FIT_FRACTION + 1)
+        self.assertLessEqual(th, 544 * mi.MARK_FIT_FRACTION + 1)
+        self.assertEqual(plan["status"], "PASS")
+        self.assertGreaterEqual(mi.min_margin_fraction(plan["margins"]), mi.MARGIN_WARN_FRACTION)
+        # 方形主体在近方形卡里按卡高 70% 放大到 ~381px（旧横向卡只有 274px）。
+        self.assertGreaterEqual(th, 380)
+        self.assertAlmostEqual(tw, th, delta=1)
+
+    def test_landscape_default_constants_keep_historical_contract(self) -> None:
+        self.assertEqual(mi.CARD_BOX, (224.0, 316.0, 800.0, 708.0))
+        self.assertEqual(mi.CARD_RADIUS, 100)
+        self.assertEqual(len(mi.CARD_PRESETS), 2)
+
+
+@unittest.skipUnless(HAS_PIL, "Pillow 未安装；按 store/README.md 建 .venv 并安装 pillow 后运行")
+class CardCheckDetectionTests(unittest.TestCase):
+    def _write_near_square_fixture(self, root: Path, front_mark: "Image.Image") -> None:
+        drawable = root / "app" / "src" / "main" / "res" / "drawable"
+        store = root / "store"
+        drawable.mkdir(parents=True, exist_ok=True)
+        store.mkdir(parents=True, exist_ok=True)
+        ns = mi.CARD_PRESETS[1]
+        mi.build_background_layer(mi.hex_rgb("#2E5BFF")).save(
+            drawable / "icon_3d_layer_0.png", format="PNG"
+        )
+        mi.build_card_layer(mi.hex_rgb("#2E5BFF"), ns.box, ns.radius).save(
+            drawable / "icon_3d_layer_1.png", format="PNG"
+        )
+        front_mark.save(drawable / "icon_3d_layer_2.png", format="PNG")
+        Image.new("RGB", (mi.SIZE, mi.SIZE), (214, 228, 255)).save(
+            store / "icon-1024.jpg", format="JPEG", quality=90
+        )
+
+    def test_detect_landscape_layer1(self) -> None:
+        card = mi.build_card_layer(mi.hex_rgb("#2E5BFF"))
+        _preset, box, kind = mi.match_card_preset_for_layer(card)
+        self.assertEqual(kind, "landscape-576x392")
+        self.assertEqual(box, mi.CARD_BOX)
+
+    def test_detect_near_square_layer1(self) -> None:
+        ns = mi.CARD_PRESETS[1]
+        card = mi.build_card_layer(mi.hex_rgb("#2E5BFF"), ns.box, ns.radius)
+        _preset, box, kind = mi.match_card_preset_for_layer(card)
+        self.assertEqual(kind, "near-square-584x544")
+        self.assertEqual(box, ns.box)
+
+    def test_check_passes_for_near_square_card_fixture(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="make-icon-ns-check-") as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            fitted, plan = mi.fit_mark_to_card(solid_mark(), mi.CARD_PRESETS[1].box)
+            self.assertEqual(plan["status"], "PASS")
+            self._write_near_square_fixture(root, fitted)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = mi.run_icon_check(root)
+            output = buf.getvalue()
+            self.assertEqual(rc, 0, msg=output)
+            self.assertIn("near-square-584x544", output)
+            self.assertIn("-> PASS", output)
+            self.assertIn("check: OK", output)
+
+    def test_check_fails_when_square_mark_measured_against_wrong_landscape_card(self) -> None:
+        # 同一近方形 layer_2 若错误地按横向卡测量会 FAIL；--check 必须从
+        # layer_1 识别真实卡片，而不是写死 CARD_BOX。
+        with tempfile.TemporaryDirectory(prefix="make-icon-ns-wrong-") as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            fitted, _plan = mi.fit_mark_to_card(solid_mark(), mi.CARD_PRESETS[1].box)
+            self._write_near_square_fixture(root, fitted)
+            bbox = mi.alpha_bbox(fitted)
+            wrong_margins = mi.side_margins(bbox, mi.CARD_BOX)
+            self.assertEqual(mi.margin_status(wrong_margins), "FAIL")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = mi.run_icon_check(root)
+            self.assertEqual(rc, 0, msg=buf.getvalue())
+
+
+@unittest.skipUnless(HAS_PIL, "Pillow 未安装；按 store/README.md 建 .venv 并安装 pillow 后运行")
+class AspectAwarePipelineTests(unittest.TestCase):
+    def test_run_pipeline_selects_near_square_and_check_agrees(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="make-icon-pipeline-") as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            source = Path(tmp) / "icon-source-1024.png"
+            solid_mark().save(source, format="PNG")
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = mi.run_pipeline(root, source, mi.hex_rgb("#2E5BFF"))
+            pipeline_output = buf.getvalue()
+            self.assertEqual(rc, 0, msg=pipeline_output)
+            self.assertIn("near-square-584x544", pipeline_output)
+            self.assertIn("Icon pipeline complete", pipeline_output)
+
+            layer1 = root / "app/src/main/res/drawable/icon_3d_layer_1.png"
+            layer2 = root / "app/src/main/res/drawable/icon_3d_layer_2.png"
+            self.assertTrue(layer1.is_file() and layer2.is_file())
+            with Image.open(layer1) as im:
+                _preset, box, kind = mi.match_card_preset_for_layer(im.convert("RGBA"))
+            self.assertEqual(kind, "near-square-584x544")
+
+            check_buf = io.StringIO()
+            with redirect_stdout(check_buf):
+                check_rc = mi.run_icon_check(root)
+            check_output = check_buf.getvalue()
+            self.assertEqual(check_rc, 0, msg=check_output)
+            self.assertIn("near-square-584x544", check_output)
+            self.assertIn("check: OK", check_output)
+
+
+@unittest.skipUnless(HAS_PIL, "Pillow 未安装；按 store/README.md 建 .venv 并安装 pillow 后运行")
 class RealStarterIconCheckTests(unittest.TestCase):
     """模板仓自己提交的图标资产必须通过新的边距检查（防止回归）。"""
 
