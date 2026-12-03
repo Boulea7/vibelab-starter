@@ -17,8 +17,11 @@ vibelab_check.py — PICO Vibe Lab 提交前自检器（仅使用 Python 标准�
                      app/build/outputs/apk/{release/app-release-unsigned.apk,
                      release/app-release.apk, debug/app-debug.apk}；
                      找到即执行 APK 三项检查，找不到则只跑仓库/清单/物料静态检查。
-                     APK 存在时还会执行 apk_stale 时效检查：APK mtime 旧于受跟踪
-                     源码输入或 HEAD 提交时间时给 WARN（不阻断），提示重新构建。
+                     APK 存在时还会执行 apk_stale 时效检查：仅比较 Gradle 构建输入
+                     （app/ 模块、根 *.gradle(.kts)、settings.gradle(.kts)、
+                     gradle.properties、gradle/）的最新受跟踪文件 mtime 与最新触及
+                     这些路径的提交时间；文档提交、rebase 改写 HEAD 时间等与构建
+                     输入无关的变化不再触发 WARN（不阻断），提示重新构建。
     --json           输出结构化 JSON（便于 CI / 工作流解析）。
 
 退出码: 0 = 无 FAIL（允许 WARN）；1 = 存在 FAIL；2 = 参数/路径错误。
@@ -45,7 +48,7 @@ from dataclasses import dataclass, asdict, field
 from pathlib import Path
 from typing import Any, Optional
 
-CHECKER_VERSION = "1.2.0"
+CHECKER_VERSION = "1.2.1"
 RULES_FILENAME = "vibelab_rules.json"
 
 ALIGN_16K = 0x4000
@@ -704,25 +707,54 @@ def auto_detect_apk(repo: Path, manifest_data: Any) -> Optional[Path]:
 
 # ---------------------------------------------------------------------------
 # APK 构建时效（apk_stale）
-#   背景：检查器只校验 vibelab.yaml  pinned 的 APK，不会构建它。若源码在 APK
-#   构建之后又改过，对齐/ABI/badging 等结论针对的是旧产物，可能让作者提交
-#   过时结果。这里比较 APK mtime 与关键源码输入的最新 mtime / HEAD 提交时间。
+#   背景：检查器只校验 vibelab.yaml  pinned 的 APK，不会构建它。若构建输入在
+#   APK 构建之后又改过，对齐/ABI/badging 等结论针对的是旧产物，可能让作者提交
+#   过时结果。这里只比较真正参与 Gradle 构建的输入：
+#     - app/  Android application 模块目录（源码、资源、模块 build 脚本等；
+#             build/ 产物目录不被 git 跟踪，文件系统遍历时也跳过）；
+#     - 根目录 *.gradle.kts / *.gradle（根构建脚本，通常是 build.gradle.*）；
+#     - settings.gradle.kts / settings.gradle；
+#     - gradle.properties；
+#     - gradle/（gradle/wrapper/ wrapper 与 gradle/libs.versions.toml 版本目录）。
+#   明确排除：docs/、store/、tools/、README、*.md 等文档与物料，build/ 输出，
+#   以及 vibelab.yaml —— 它是 Vibe Lab 提交清单（PICO 发布 CLI 与本检查器
+#   消费），没有任何 Gradle 脚本读取它，不是 APK 构建输入。
+#   因此 docs-only 提交、git rebase 改写 HEAD 提交时间等不触及构建输入的变化
+#   不会再造成误报；也不再使用 plain HEAD 提交时间。
 # ---------------------------------------------------------------------------
 
-# 参与时效比较的源码输入（相对 Gradle 根；目录按其中全部文件递归取最新 mtime）。
-STALENESS_SOURCE_PATHS: tuple[str, ...] = (
-    "app/src",
-    "app/build.gradle.kts",
-    "build.gradle.kts",
+# 构建输入路径规格（相对 Gradle 根；文件/目录均可，目录递归；支持根目录单层
+# glob，如 "*.gradle.kts"）。规则 JSON 的 apk_staleness.source_paths 可覆盖。
+STALENESS_BUILD_INPUT_PATHS: tuple[str, ...] = (
+    "app",
+    "*.gradle.kts",
+    "*.gradle",
     "settings.gradle.kts",
-    "gradle/libs.versions.toml",
+    "settings.gradle",
     "gradle.properties",
-    "vibelab.yaml",
+    "gradle",
 )
 
 # 模板 README / SKILL 文档记载的 release 构建命令（默认无签名 -> unsigned APK）。
 STALENESS_REBUILD_COMMAND = "./gradlew assembleRelease"
 STALENESS_APK_OUTPUT_REL = "app/build/outputs/apk/release/app-release-unsigned.apk"
+
+
+@dataclass(frozen=True)
+class BuildInputFreshness:
+    """APK 时效比较的两类构建输入时间信号。
+
+    file_ts/file_label：最新构建输入文件的 mtime（git 仓取 ``git ls-files``
+    受跟踪文件；非 git 仓或 git 口径无文件时回退文件系统遍历）及其相对路径。
+    commit_ts/commit_label：最新触及构建输入路径的提交 committer 时间
+    （``git log -1 --format=%ct -- <paths>``）与 ``短SHA 主题`` 说明。
+    """
+
+    file_ts: Optional[float] = None
+    file_label: str = ""
+    file_source: str = ""          # "git ls-files" | "filesystem walk"
+    commit_ts: Optional[float] = None
+    commit_label: str = ""
 
 
 def _git_run(repo: Path, args: list[str], timeout: int = 20) -> Optional[subprocess.CompletedProcess]:
@@ -735,11 +767,39 @@ def _git_run(repo: Path, args: list[str], timeout: int = 20) -> Optional[subproc
         return None
 
 
-def _newest_fs_input_time(repo: Path, source_paths: tuple[str, ...]) -> tuple[Optional[float], str]:
-    """文件系统口径：给定路径（文件或目录递归）下最新文件的 mtime 与相对路径。"""
+def _expand_input_paths(repo: Path, source_paths: tuple[str, ...]) -> list[str]:
+    """把路径规格展开为相对 repo 根的具体路径（去重、保序）。
+
+    含 glob 元字符的规格只在 repo 根做单层匹配（如 ``*.gradle.kts``），
+    不递归；普通文件/目录路径原样保留（不存在的路径交给 git/文件系统口径
+    自行忽略）。
+    """
+    expanded: list[str] = []
+    seen: set[str] = set()
+    for rel in source_paths:
+        candidates: list[str] = []
+        if any(ch in rel for ch in "*?["):
+            try:
+                candidates = [p.name for p in repo.glob(rel) if p.is_file()]
+            except OSError:
+                candidates = []
+        else:
+            candidates = [rel]
+        for name in candidates:
+            if name not in seen:
+                seen.add(name)
+                expanded.append(name)
+    return expanded
+
+
+def _newest_fs_input_file(repo: Path, paths: list[str]) -> tuple[Optional[float], str]:
+    """文件系统口径：给定路径（文件或目录递归）下最新文件的 mtime 与相对路径。
+
+    目录遍历时跳过 SKIP_DIRS（含 build/、.gradle/ 等产物/缓存目录）。
+    """
     newest: Optional[float] = None
     newest_label = ""
-    for rel in source_paths:
+    for rel in paths:
         target = repo / rel
         files: list[Path] = []
         if target.is_file():
@@ -760,55 +820,89 @@ def _newest_fs_input_time(repo: Path, source_paths: tuple[str, ...]) -> tuple[Op
                     newest_label = str(fp.relative_to(repo))
                 except ValueError:
                     newest_label = str(fp)
-    if newest is None:
+    return newest, newest_label
+
+
+def _newest_tracked_input_file(repo: Path, paths: list[str]) -> tuple[Optional[float], str]:
+    """git 口径：``git ls-files -z -- <paths>`` 受跟踪构建输入中最新文件 mtime。"""
+    proc = _git_run(repo, ["ls-files", "-z", "--", *paths])
+    if proc is None or proc.returncode != 0:
         return None, ""
-    return newest, f"文件系统源输入 {newest_label} 的修改时间"
+    newest_ts: Optional[float] = None
+    newest_label = ""
+    for raw in proc.stdout.split(b"\x00"):
+        if not raw:
+            continue
+        rel = raw.decode("utf-8", errors="replace")
+        try:
+            mt = (repo / rel).stat().st_mtime
+        except OSError:
+            continue
+        if newest_ts is None or mt > newest_ts:
+            newest_ts, newest_label = mt, rel
+    return newest_ts, newest_label
 
 
-def newest_source_input_time(repo: Path,
-                             source_paths: tuple[str, ...] = STALENESS_SOURCE_PATHS
-                             ) -> tuple[Optional[float], str]:
-    """返回 (最新源码输入时间戳（epoch 秒）, 来源说明)。
+def _newest_input_commit(repo: Path, paths: list[str]) -> tuple[Optional[float], str]:
+    """最新触及构建输入路径的提交时间：``git log -1 --format=%ct -- <paths>``。
 
-    Git 仓：用 ``git ls-files -z -- <paths>`` 取这些路径下受跟踪文件的 mtime，
-    再与 ``git log -1 --format=%ct`` 的 HEAD 提交时间取最新。非 git 仓、git
-    不可用或 git 口径拿不到任何时间时，回退为这些路径的文件系统 mtime。
-    所有输入都不存在时返回 (None, "")。
+    刻意不使用 plain ``git log -1`` 的 HEAD 时间：docs-only 提交或 rebase
+    改写的 HEAD committer 时间与 APK 构建无关。返回 (committer epoch 秒,
+    "短SHA 主题")；没有任何提交触及这些路径时返回 (None, "")。
     """
-    proc = _git_run(repo, ["ls-files", "-z", "--", *source_paths])
-    if proc is not None and proc.returncode == 0:
-        newest_file_ts: Optional[float] = None
-        newest_file_label = ""
-        for raw in proc.stdout.split(b"\x00"):
-            if not raw:
-                continue
-            rel = raw.decode("utf-8", errors="replace")
-            try:
-                mt = (repo / rel).stat().st_mtime
-            except OSError:
-                continue
-            if newest_file_ts is None or mt > newest_file_ts:
-                newest_file_ts, newest_file_label = mt, rel
+    proc = _git_run(repo, ["log", "-1", "--format=%ct%x09%h%x09%s", "--", *paths])
+    if proc is None or proc.returncode != 0:
+        return None, ""
+    line = proc.stdout.decode("utf-8", errors="replace").strip()
+    if not line:
+        return None, ""
+    parts = line.split("\t", 2)
+    if not re.fullmatch(r"\d{1,12}", parts[0].strip()):
+        return None, ""
+    ts = float(int(parts[0].strip()))
+    if len(parts) >= 3:
+        return ts, f"{parts[1].strip()} {parts[2].strip()}"
+    if len(parts) == 2 and parts[1].strip():
+        return ts, parts[1].strip()
+    return ts, ""
 
-        head_ts: Optional[float] = None
-        log = _git_run(repo, ["log", "-1", "--format=%ct"])
-        if log is not None and log.returncode == 0:
-            token = log.stdout.decode("utf-8", errors="replace").strip()
-            if re.fullmatch(r"\d{1,12}", token):
-                head_ts = float(int(token))
 
-        candidates: list[tuple[float, str]] = []
-        if newest_file_ts is not None:
-            candidates.append((newest_file_ts, f"受跟踪源文件 {newest_file_label} 的修改时间"))
-        if head_ts is not None:
-            candidates.append((head_ts, "HEAD 提交时间"))
-        if candidates:
-            ts, label = max(candidates, key=lambda item: item[0])
-            return ts, label
-        # git 仓但尚无提交/匹配跟踪文件（如刚 git init）：回退文件系统口径，
-        # 把未跟踪的本地源码 mtime 也纳入比较。
+def collect_build_input_freshness(
+    repo: Path,
+    source_paths: tuple[str, ...] = STALENESS_BUILD_INPUT_PATHS,
+) -> BuildInputFreshness:
+    """收集 APK 时效比较所需的构建输入时间信号。
 
-    return _newest_fs_input_time(repo, source_paths)
+    Git 仓：文件 mtime 取 ``git ls-files`` 限定构建输入路径的受跟踪文件；
+    提交时间取最新触及这些路径的提交（pathspec 限定，非 HEAD）。git 口径
+    拿不到任何受跟踪文件时（如刚 ``git init`` 尚无提交）回退文件系统遍历。
+    非 git 仓 / git 不可用：文件 mtime 走文件系统遍历（跳过 build/ 等目录），
+    无提交信号。所有输入都不存在时返回全空的 ``BuildInputFreshness``。
+    """
+    paths = _expand_input_paths(repo, source_paths)
+    if not paths:
+        return BuildInputFreshness()
+
+    ls_proc = _git_run(repo, ["ls-files", "-z", "--", *paths])
+    if ls_proc is not None and ls_proc.returncode == 0:
+        file_ts, file_label = _newest_tracked_input_file(repo, paths)
+        commit_ts, commit_label = _newest_input_commit(repo, paths)
+        if file_ts is not None:
+            return BuildInputFreshness(
+                file_ts=file_ts, file_label=file_label, file_source="git ls-files",
+                commit_ts=commit_ts, commit_label=commit_label,
+            )
+        # git 仓但这些路径下没有受跟踪文件（刚 init / 全未跟踪）：回退 FS。
+        fs_ts, fs_label = _newest_fs_input_file(repo, paths)
+        return BuildInputFreshness(
+            file_ts=fs_ts, file_label=fs_label, file_source="filesystem walk",
+            commit_ts=commit_ts, commit_label=commit_label,
+        )
+
+    # 非 git 仓或 git 不可用：仅文件系统口径。
+    fs_ts, fs_label = _newest_fs_input_file(repo, paths)
+    return BuildInputFreshness(file_ts=fs_ts, file_label=fs_label,
+                               file_source="filesystem walk")
 
 
 def format_local_time(ts: float) -> str:
@@ -817,42 +911,90 @@ def format_local_time(ts: float) -> str:
 
 
 def check_apk_staleness(rep: Report) -> None:
-    """APK 与源码输入/HEAD 的时效比较；APK 更旧给 WARN（不影响退出码）。"""
+    """APK 与构建输入（文件 mtime + 触及输入的提交时间）的时效比较。
+
+    APK 更旧给 WARN（不影响退出码）。比较范围仅限 Gradle 构建输入，
+    docs/store/tools/README/*.md、build/ 产物与 vibelab.yaml 清单不参与，
+    也不使用 plain HEAD 提交时间，避免文档提交与 rebase 改写时间造成误报。
+    """
     apk = rep.apk
     assert apk is not None and apk.is_file()
     cfg = rep.rules.get("apk_staleness", {}) if isinstance(rep.rules, dict) else {}
     if not isinstance(cfg, dict):
         cfg = {}
     raw_paths = cfg.get("source_paths")
-    source_paths = tuple(raw_paths) if isinstance(raw_paths, list) and raw_paths else STALENESS_SOURCE_PATHS
+    source_paths = tuple(raw_paths) if isinstance(raw_paths, list) and raw_paths else STALENESS_BUILD_INPUT_PATHS
     rebuild_cmd = str(cfg.get("rebuild_command") or STALENESS_REBUILD_COMMAND)
     apk_output_rel = str(cfg.get("apk_output_rel") or STALENESS_APK_OUTPUT_REL)
 
     apk_mtime = apk.stat().st_mtime
-    source_ts, source_label = newest_source_input_time(rep.repo, source_paths)
-    if source_ts is None:
-        # 没有任何可比较的源码输入（极端极简夹具）：不额外制造结论。
+    fresh = collect_build_input_freshness(rep.repo, source_paths)
+    if fresh.file_ts is None and fresh.commit_ts is None:
+        # 没有任何可比较的构建输入（极端极简夹具）：不额外制造结论。
         return
 
     apk_local = format_local_time(apk_mtime)
-    src_local = format_local_time(source_ts)
-    if apk_mtime < source_ts:
+    file_source_desc = "git 跟踪文件 mtime" if fresh.file_source == "git ls-files" else "文件系统遍历 mtime"
+
+    # 消息中必须点名最新的构建输入文件及其时间；极端情况下只有提交信号时
+    # 退化为点名最新触及构建输入的提交。
+    if fresh.file_ts is not None:
+        file_line = (
+            f"  最新构建输入文件：{fresh.file_label}，"
+            f"修改时间 {format_local_time(fresh.file_ts)}（本地时间，{file_source_desc}）"
+        )
+    else:
+        file_line = ""
+    commit_line = ""
+    if fresh.commit_ts is not None:
+        commit_desc = f"，{fresh.commit_label}" if fresh.commit_label else ""
+        commit_line = (
+            f"  最新构建输入提交：{format_local_time(fresh.commit_ts)}"
+            f"（本地时间{commit_desc}；仅统计触及构建输入路径的提交，非 HEAD）"
+        )
+
+    stale_by_file = fresh.file_ts is not None and apk_mtime < fresh.file_ts
+    stale_by_commit = fresh.commit_ts is not None and apk_mtime < fresh.commit_ts
+    if stale_by_file or stale_by_commit:
+        trigger = []
+        if stale_by_file:
+            trigger.append("最新构建输入文件的修改时间")
+        if stale_by_commit:
+            trigger.append("最新触及构建输入的提交时间")
         rep.add(
             "apk_stale", "WARN",
-            f"pinned APK 早于最新源码输入，对齐/ABI/体积/badging 等 APK 检查可能基于旧构建：\n"
+            f"pinned APK 早于最新构建输入，对齐/ABI/体积/badging 等 APK 检查可能基于旧构建：\n"
             f"  APK 时间：{apk_local}（本地时间）\n"
-            f"  最新源码：{src_local}（本地时间，来源：{source_label}）\n"
-            f"源码或 HEAD 提交晚于该 APK，说明 APK 构建后源码又有变更；"
+            + (file_line + "\n" if file_line else "")
+            + (commit_line + "\n" if commit_line else "")
+            + f"{'、'.join(trigger)}晚于该 APK，说明 APK 构建后构建输入又有变更；"
+            f"比较范围仅 app/ 模块、根 *.gradle(.kts)、settings.gradle(.kts)、"
+            f"gradle.properties 与 gradle/（wrapper/版本目录），"
+            f"docs/、store/、tools/、README、*.md、build/ 产物及 vibelab.yaml 清单不参与。"
             f"请重新构建后再提交，不要把旧 APK 的检查结果当作当前源码结论。",
             f"在 Gradle 工程根执行模板文档的 release 构建命令 `{rebuild_cmd}`"
             f"（产物 {apk_output_rel}），构建完成后重跑 "
             f"`python3 -I tools/vibelab_check.py`。",
         )
     else:
+        detail_parts: list[str] = []
+        if fresh.file_ts is not None:
+            detail_parts.append(
+                f"最新构建输入文件 {fresh.file_label} 的修改时间 "
+                f"{format_local_time(fresh.file_ts)}（本地时间，{file_source_desc}）"
+            )
+        if fresh.commit_ts is not None:
+            commit_detail = (
+                f"最新触及构建输入的提交时间 {format_local_time(fresh.commit_ts)}（本地时间"
+            )
+            if fresh.commit_label:
+                commit_detail += f"，{fresh.commit_label}"
+            commit_detail += "）"
+            detail_parts.append(commit_detail)
         rep.add(
             "apk_stale", "PASS",
-            f"APK 时间 {apk_local}（本地）不早于最新源码时间 {src_local}"
-            f"（本地，来源：{source_label}），APK 与当前源码输入同步。",
+            f"APK 时间 {apk_local}（本地）不早于{'与'.join(detail_parts)}，"
+            f"APK 与当前构建输入同步（仅比较构建输入，不含文档提交与 HEAD 重写时间）。",
         )
 
 

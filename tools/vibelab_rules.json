@@ -182,24 +182,28 @@
     "status_when_stale": "WARN",
     "blocks_exit_code": false,
     "compare_apk_mtime_against": [
-      "newest_mtime_of_git_ls_files_source_inputs",
-      "head_commit_time_git_log_minus1_format_ct"
+      "newest_mtime_of_tracked_build_input_files_via_git_ls_files",
+      "newest_commit_touching_build_inputs_via_git_log_minus1_format_ct_with_pathspec"
     ],
-    "take_newest": true,
+    "plain_head_commit_time_used": false,
+    "build_input_scope": "app module directory; root *.gradle.kts/*.gradle; settings.gradle.kts/settings.gradle; gradle.properties; gradle/ (wrapper and version catalog)",
+    "excluded_paths": ["docs/", "store/", "tools/", "README", "*.md", "build/ output directories", "vibelab.yaml (submission manifest consumed by the PICO CLI/checker, not read by Gradle)"],
     "source_paths": [
-      "app/src",
-      "app/build.gradle.kts",
-      "build.gradle.kts",
+      "app",
+      "*.gradle.kts",
+      "*.gradle",
       "settings.gradle.kts",
-      "gradle/libs.versions.toml",
+      "settings.gradle",
       "gradle.properties",
-      "vibelab.yaml"
+      "gradle"
     ],
-    "non_git_fallback": "filesystem_mtimes_of_source_paths",
+    "non_git_fallback": "filesystem_walk_of_build_input_paths_skipping_build_dirs",
+    "warn_message_names_newest_build_input_file_and_time": true,
     "skip_when_apk_missing": true,
     "rebuild_command": "./gradlew assembleRelease",
     "apk_output_rel": "app/build/outputs/apk/release/app-release-unsigned.apk",
-    "introduced_in_checker_version": "1.2.0"
+    "introduced_in_checker_version": "1.2.0",
+    "semantics_changed_in_checker_version": "1.2.1"
   },
   "manifest": {
     "filename": "vibelab.yaml",

@@ -16,6 +16,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -779,7 +780,7 @@ class AutoDetectApkTests(unittest.TestCase):
 
 
 class ApkStalenessTests(unittest.TestCase):
-    """apk_stale：APK mtime 与源码输入/HEAD 时间的时效比较。"""
+    """apk_stale：APK mtime 与构建输入（文件 mtime / 触及输入的提交）的时效比较。"""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="vibelab-stale-test-")
@@ -802,22 +803,62 @@ class ApkStalenessTests(unittest.TestCase):
     def _staleness(self, rep: vc.Report) -> list[vc.Finding]:
         return [f for f in rep.findings if f.id == "apk_stale"]
 
-    def _set_watched_times(self, ts: float) -> None:
-        """把 STALENESS_SOURCE_PATHS 中存在的文件（含 app/src 递归）mtime 设为 ts。"""
-        for rel in vc.STALENESS_SOURCE_PATHS:
+    def _set_build_input_times(self, ts: float) -> None:
+        """把 STALENESS_BUILD_INPUT_PATHS 展开后存在的文件 mtime 设为 ts。
+
+        目录递归时由检查器同一套 SKIP_DIRS 规则跳过 build/ 等产物目录，
+        因此不会动到 app/build 下的夹具 APK。
+        """
+        for rel in vc._expand_input_paths(self.root, vc.STALENESS_BUILD_INPUT_PATHS):
             target = self.root / rel
             if target.is_file():
                 os.utime(target, (ts, ts))
             elif target.is_dir():
-                for dirpath, _dirnames, filenames in os.walk(target):
+                for dirpath, dirnames, filenames in os.walk(target):
+                    dirnames[:] = [d for d in dirnames if d not in vc.SKIP_DIRS]
                     for name in filenames:
                         fp = Path(dirpath) / name
                         os.utime(fp, (ts, ts))
 
+    def _git(self, *args: str, env: dict | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["git", "-C", str(self.root), *args],
+            capture_output=True, text=True, timeout=30, env=env,
+        )
+
+    def _git_commit(self, message: str, date_iso: str | None = None) -> None:
+        """在临时仓提交；固定提交日期用于确定性断言。
+
+        不覆盖身份：本机有全局 Git 身份守卫；CI 临时仓若无身份则跳过用例。
+        """
+        env = dict(os.environ)
+        if date_iso is not None:
+            env["GIT_AUTHOR_DATE"] = date_iso
+            env["GIT_COMMITTER_DATE"] = date_iso
+        self._git("add", "-A")
+        proc = self._git("commit", "-q", "-m", message, env=env)
+        if proc.returncode != 0:
+            self.skipTest(f"临时 git 仓无法提交（环境无可用 git 身份）：{proc.stderr.strip()}")
+
+    def _git_head_ct(self) -> int:
+        return int(self._git("log", "-1", "--format=%ct").stdout.strip())
+
+    def _git_input_commit(self) -> tuple[int, str]:
+        """最新触及构建输入路径的提交 (committer epoch, '短SHA 主题')。"""
+        proc = self._git(
+            "log", "-1", "--format=%ct%x09%h%x09%s", "--",
+            "app", "build.gradle.kts", "build.gradle",
+            "settings.gradle.kts", "settings.gradle",
+            "gradle.properties", "gradle",
+        )
+        token = proc.stdout.strip()
+        ts_text, _, meta = token.partition("\t")
+        return int(ts_text), meta
+
     def test_fresh_apk_reports_pass(self) -> None:
-        # 源码输入先落盘（旧），APK 刚构建（新）-> apk_stale PASS。
+        # 构建输入先落盘（旧），APK 刚构建（新）-> apk_stale PASS。
         now = time.time()
-        self._set_watched_times(now - 1000)
+        self._set_build_input_times(now - 1000)
         os.utime(self.apk, (now, now))
         rep = self._run_check()
         findings = self._staleness(rep)
@@ -827,9 +868,10 @@ class ApkStalenessTests(unittest.TestCase):
         self.assertFalse(any(f.status == "WARN" for f in findings))
 
     def test_stale_apk_reports_warn_with_times_and_rebuild_command(self) -> None:
-        # APK 比所有源码输入旧 1 小时以上 -> WARN，含两个本地时间戳与重建命令。
+        # APK 比所有构建输入旧 1 小时以上 -> WARN，含本地时间戳、点名最新
+        # 构建输入文件，并给出重建命令。
         now = time.time()
-        self._set_watched_times(now - 1000)
+        self._set_build_input_times(now - 1000)
         old_apk = now - 5000
         os.utime(self.apk, (old_apk, old_apk))
         rep = self._run_check()
@@ -841,56 +883,178 @@ class ApkStalenessTests(unittest.TestCase):
         self.assertEqual(rep.counts()["FAIL"], 0)
         # 两个本地时间戳（YYYY-MM-DD HH:MM:SS）都出现在消息里
         self.assertIn("APK 时间：", finding.message)
-        self.assertIn("最新源码：", finding.message)
+        self.assertIn("最新构建输入文件：", finding.message)
         self.assertRegex(finding.message, r"APK 时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
-        self.assertRegex(finding.message, r"最新源码：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
+        self.assertRegex(
+            finding.message,
+            r"最新构建输入文件：[^，\n]+，修改时间 \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}",
+        )
         self.assertIn("本地时间", finding.message)
         # 修复建议给出模板文档的 release 构建命令
         self.assertIn("./gradlew assembleRelease", finding.hint)
         self.assertIn("app-release-unsigned.apk", finding.hint)
 
     def test_missing_git_falls_back_to_filesystem_mtimes(self) -> None:
-        # 夹具目录不是 git 仓：时间收集必须回退到文件系统 mtime。
-        ts, label = vc.newest_source_input_time(self.root, vc.STALENESS_SOURCE_PATHS)
-        self.assertIsNotNone(ts)
-        self.assertIn("文件系统", label)
+        # 夹具目录不是 git 仓：时间收集必须回退到构建输入路径的文件系统 mtime。
+        fresh = vc.collect_build_input_freshness(self.root, vc.STALENESS_BUILD_INPUT_PATHS)
+        self.assertIsNotNone(fresh.file_ts)
+        self.assertEqual(fresh.file_source, "filesystem walk")
+        self.assertIsNone(fresh.commit_ts)
 
-        # 把 vibelab.yaml 改成未来时间，APK 保持当前时间 -> 仅靠文件系统也能判 stale。
+        # 把构建输入 gradle/libs.versions.toml 改成未来时间，APK 保持当前时间
+        # -> 仅靠文件系统也能判 stale，且 WARN 点名该构建输入文件。
         future = time.time() + 3600
-        os.utime(self.root / "vibelab.yaml", (future, future))
+        catalog = self.root / "gradle" / "libs.versions.toml"
+        os.utime(catalog, (future, future))
         rep = self._run_check()
         findings = self._staleness(rep)
         self.assertEqual(len(findings), 1)
         self.assertEqual(findings[0].status, "WARN", msg=findings[0].message)
-        self.assertIn("文件系统源输入 vibelab.yaml", findings[0].message)
+        self.assertIn("gradle/libs.versions.toml", findings[0].message)
+        self.assertIn("文件系统遍历 mtime", findings[0].message)
 
-    def test_git_repo_includes_head_commit_time(self) -> None:
-        # git 仓：HEAD 提交时间（固定为 2030 年）晚于 2026 年的 APK 与源文件，
-        # 即使 APK 比工作区源文件新，也必须因 HEAD 时间给出 WARN。
-        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True, timeout=30)
-        subprocess.run(["git", "add", "-A"], cwd=self.root, check=True, timeout=30)
-        future_date = "2030-01-01T00:00:00 +0800"
-        # 不覆盖 GIT_AUTHOR/COMMITTER 身份：本机有全局 Git 身份守卫，要求使用
-        # 个人身份；CI 临时仓若无身份则跳过本用例（git 分支另有函数级覆盖）。
-        git_env = dict(os.environ,
-                       GIT_AUTHOR_DATE=future_date,
-                       GIT_COMMITTER_DATE=future_date)
-        try:
-            subprocess.run(["git", "commit", "-q", "-m", "fixture commit"],
-                           cwd=self.root, check=True, timeout=30, env=git_env,
-                           capture_output=True, text=True)
-        except subprocess.CalledProcessError as exc:
-            self.skipTest(f"临时 git 仓无法提交（环境无可用 git 身份）：{exc.stderr or exc}")
+    def test_docs_only_commit_after_apk_passes(self) -> None:
+        # 场景 (a)：APK 构建之后只有 docs/ 与根 README 的文档提交，HEAD 提交
+        # 时间比 APK 新，但没有任何构建输入变化 -> apk_stale 必须 PASS。
         now = time.time()
-        os.utime(self.apk, (now, now))
-        ts, label = vc.newest_source_input_time(self.root, vc.STALENESS_SOURCE_PATHS)
-        self.assertIsNotNone(ts)
-        self.assertIn("HEAD 提交时间", label)
+        old_input = now - 100_000
+        apk_ts = now - 1_000
+        self._set_build_input_times(old_input)
+        os.utime(self.apk, (apk_ts, apk_ts))
+
+        self._git("init", "-q")
+        self._git_commit("initial fixture with build inputs", "2020-01-01T00:00:00 +0800")
+        # 提交不重写工作区文件；再固定一次输入 mtime，并确保 APK 时间最晚设定。
+        self._set_build_input_times(old_input)
+        os.utime(self.apk, (apk_ts, apk_ts))
+
+        (self.root / "docs").mkdir(exist_ok=True)
+        (self.root / "docs" / "release-notes.md").write_text("# Release notes\n", encoding="utf-8")
+        (self.root / "README.md").write_text("# Fixture README\n", encoding="utf-8")
+        # 文档提交时间取当前时间（晚于 APK 的 apk_ts），复现旧逻辑的误报条件。
+        self._git_commit("docs: refresh readiness facts")
+
+        head_ct = self._git_head_ct()
+        input_ct, input_meta = self._git_input_commit()
+        self.assertGreater(head_ct, apk_ts, msg="前置条件：HEAD 时间应晚于 APK")
+        self.assertLess(input_ct, apk_ts, msg="前置条件：构建输入提交应早于 APK")
+        self.assertIn("initial fixture", input_meta)
+
         rep = self._run_check()
         findings = self._staleness(rep)
         self.assertEqual(len(findings), 1)
-        self.assertEqual(findings[0].status, "WARN", msg=findings[0].message)
-        self.assertIn("HEAD 提交时间", findings[0].message)
+        self.assertEqual(findings[0].status, "PASS", msg=findings[0].message)
+        self.assertIn("同步", findings[0].message)
+        # 被排除的文档路径不得出现在时效结论里。
+        self.assertNotIn("docs/release-notes.md", findings[0].message)
+
+    def test_app_source_modified_after_apk_warns_naming_file(self) -> None:
+        # 场景 (b)：APK 之后 app 模块源码被修改 -> WARN，且消息点名最新的
+        # 构建输入文件（相对路径）与其本地时间。
+        now = time.time()
+        self._set_build_input_times(now - 10_000)
+        apk_ts = now - 5_000
+        os.utime(self.apk, (apk_ts, apk_ts))
+
+        src_dir = (
+            self.root / "app" / "src" / "main" / "kotlin"
+            / "com" / "example" / "fixtureapp"
+        )
+        src_dir.mkdir(parents=True, exist_ok=True)
+        src_file = src_dir / "StaleScreen.kt"
+        src_file.write_text(
+            "package com.example.fixtureapp\n\nclass StaleScreen\n", encoding="utf-8")
+        src_ts = now - 100
+        os.utime(src_file, (src_ts, src_ts))
+
+        rep = self._run_check()
+        findings = self._staleness(rep)
+        self.assertEqual(len(findings), 1)
+        finding = findings[0]
+        self.assertEqual(finding.status, "WARN", msg=finding.message)
+        rel = src_file.relative_to(self.root).as_posix()
+        self.assertIn(rel, finding.message)
+        self.assertIn(vc.format_local_time(src_ts), finding.message)
+        self.assertRegex(
+            finding.message,
+            rf"最新构建输入文件：{re.escape(rel)}，修改时间 \d{{4}}-\d{{2}}-\d{{2}} \d{{2}}:\d{{2}}:\d{{2}}",
+        )
+        self.assertIn("./gradlew assembleRelease", finding.hint)
+
+    def test_rebase_like_head_time_newer_but_inputs_unchanged_passes(self) -> None:
+        # 场景 (c)：rebase 改写了顶端提交的 committer 时间（固定 2030 年），
+        # plain HEAD 比 APK 新；但该提交只动文档，最新触及构建输入的提交仍是
+        # 2020 年那次 -> 新逻辑只看构建输入信号，apk_stale 必须 PASS。
+        now = time.time()
+        old_input = now - 100_000
+        apk_ts = now - 1_000
+        self._set_build_input_times(old_input)
+        os.utime(self.apk, (apk_ts, apk_ts))
+
+        self._git("init", "-q")
+        self._git_commit("initial fixture with build inputs", "2020-01-01T00:00:00 +0800")
+        self._set_build_input_times(old_input)
+        os.utime(self.apk, (apk_ts, apk_ts))
+
+        (self.root / "docs").mkdir(exist_ok=True)
+        (self.root / "docs" / "rebase-notes.md").write_text("# Rebase notes\n", encoding="utf-8")
+        # 模拟 rebase 后被重写的 committer 日期（未来时间），文件内容相对
+        # 构建输入没有任何变化。
+        self._git_commit("docs: notes after rebase", "2030-01-01T00:00:00 +0800")
+
+        head_ct = self._git_head_ct()
+        input_ct, input_meta = self._git_input_commit()
+        self.assertGreater(head_ct, apk_ts, msg="前置条件：被改写的 HEAD 时间应晚于 APK")
+        self.assertLess(input_ct, apk_ts, msg="前置条件：构建输入提交应早于 APK")
+        self.assertIn("initial fixture", input_meta)
+
+        fresh = vc.collect_build_input_freshness(
+            self.root, vc.STALENESS_BUILD_INPUT_PATHS)
+        self.assertIsNotNone(fresh.commit_ts)
+        self.assertLess(fresh.commit_ts, apk_ts)
+        self.assertIn("initial fixture", fresh.commit_label)
+
+        rep = self._run_check()
+        findings = self._staleness(rep)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].status, "PASS", msg=findings[0].message)
+        self.assertIn("同步", findings[0].message)
+
+    def test_version_catalog_changed_after_apk_warns(self) -> None:
+        # 场景 (d)：gradle/libs.versions.toml（版本目录，构建输入）在 APK 之后
+        # 修改并提交 -> WARN，且消息点名 gradle/libs.versions.toml 与其时间。
+        now = time.time()
+        self._set_build_input_times(now - 100_000)
+        apk_ts = now - 1_000
+        os.utime(self.apk, (apk_ts, apk_ts))
+
+        self._git("init", "-q")
+        self._git_commit("initial fixture with build inputs", "2020-01-01T00:00:00 +0800")
+        self._set_build_input_times(now - 100_000)
+        os.utime(self.apk, (apk_ts, apk_ts))
+
+        catalog = self.root / "gradle" / "libs.versions.toml"
+        catalog_text = catalog.read_text(encoding="utf-8")
+        catalog.write_text(
+            catalog_text.replace('agp = "8.13.2"', 'agp = "8.13.3"'),
+            encoding="utf-8",
+        )
+        catalog_ts = time.time()
+        os.utime(catalog, (catalog_ts, catalog_ts))
+        self._git_commit("chore(gradle): bump AGP version catalog")
+
+        rep = self._run_check()
+        findings = self._staleness(rep)
+        self.assertEqual(len(findings), 1)
+        finding = findings[0]
+        self.assertEqual(finding.status, "WARN", msg=finding.message)
+        self.assertIn("gradle/libs.versions.toml", finding.message)
+        self.assertIn(vc.format_local_time(catalog_ts), finding.message)
+        self.assertRegex(
+            finding.message,
+            r"最新构建输入文件：gradle/libs\.versions\.toml，修改时间 "
+            r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}",
+        )
 
     def test_missing_apk_adds_no_staleness_message(self) -> None:
         # APK 不存在时保持既有行为：不追加 apk_stale 消息。
