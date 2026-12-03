@@ -61,13 +61,19 @@ python3 -I tools/vibelab_check.py <gradle-root> --apk <apk> --json
 
 - 裸命令的 APK 自动探测只认磁盘上真实存在的产物；未构建时安静跳过 APK 检查，
   并保留 `build.apk_path` 不存在的 WARN 提示先构建。`--apk` 始终优先。
+- APK 时效检查 `apk_stale`（WARN，不阻断）：APK mtime 旧于 `app/src` 等关键源码
+  输入的最新 mtime 或 HEAD 提交时间（git 仓用 `git ls-files` + `git log -1 %ct`
+  取最新；非 git 仓回退文件系统 mtime）时，输出两个本地时间戳并给出
+  `./gradlew assembleRelease` 重建命令；看到该 WARN 必须先重新构建，再采信
+  zipalign/ELF/体积等 APK 结论。APK 不存在时不产生此消息。
 
 - 输出每条 `[PASS] / [WARN] / [FAIL]` + 中文说明 + `修复建议`。
 - 退出码：`0` = 无 FAIL（允许 WARN）；`1` = 有 FAIL；`2` = 路径/参数错误。
   CI 中应把 FAIL 作为阻断；WARN（占位符、网页/CLI 长度口径差异、参赛前缀等）
   要逐条人工确认。
 - 修改检查器后运行自测：`python3 -I tools/test_vibelab_check.py`
-  （39 个 unittest，夹具在临时目录生成，含 APK 自动探测与合成 ELF 对齐用例；也可
+  （44 个 unittest，夹具在临时目录生成，含 APK 自动探测、合成 ELF 对齐与
+  APK 时效（新鲜 PASS/过期 WARN/无 git 回退）用例；也可
   `python3 -I -m unittest discover -s tools -p 'test_*.py'`）。
 
 推荐循环：**构建 → 带 `--apk` 跑检查 → 按 FAIL 修复 → 重新构建 → 复跑直到

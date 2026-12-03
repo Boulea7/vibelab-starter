@@ -514,13 +514,14 @@ AI 工具使用规模或模型品牌不单独决定得分；高级空间能力�
 
 ### 9.1 本仓校验器的实际运行方式
 
-上述检查层级由同仓 `tools/vibelab_check.py`（纯标准库，规则数据 `tools/vibelab_rules.json`，自测 `tools/test_vibelab_check.py`，共 39 个 unittest）实现：
+上述检查层级由同仓 `tools/vibelab_check.py`（纯标准库，规则数据 `tools/vibelab_rules.json`，自测 `tools/test_vibelab_check.py`，共 44 个 unittest）实现：
 
 ```sh
 python3 -I tools/vibelab_check.py [gradle-root] [--apk <apk>] [--json]
 ```
 
 - 不带 `--apk` 时执行第 1–3、5 层与仓库静态检查；若磁盘上存在 APK，会自动探测 `vibelab.yaml` 的 `build.apk_path`，回退 `app/build/outputs/apk/release/app-release-unsigned.apk`、`app-release.apk`、`debug/app-debug.apk`，并追加第 4 层的 APK 三项（体积 <100 MiB、`zipalign -c -P 16`、每个 `.so` 的 PT_LOAD `p_align ≥ 0x4000` 与 ABI 仅 `arm64-v8a`）。显式 `--apk` 优先；CI（`.github/workflows/ci.yml`）在 `assembleRelease` 后显式传 `--apk` 并运行 unittest。
+- APK 时效检查（`apk_stale`，WARN 不阻断）：APK 存在时比较其 mtime 与 `git ls-files` 下 `app/src`、`app/build.gradle.kts`、`build.gradle.kts`、`settings.gradle.kts`、`gradle/libs.versions.toml`、`gradle.properties`、`vibelab.yaml` 跟踪文件的最新 mtime 以及 `git log -1 --format=%ct` 的 HEAD 提交时间（取最新；非 git 仓回退这些路径的文件系统 mtime）；APK 更旧则输出两个本地时间戳与 `./gradlew assembleRelease` 重建命令，防止源码在构建后变更、却对过期 APK 的对齐/ABI 结论误报通过。APK 不存在时不产生该消息。
 - 退出码：`0` 无 FAIL（允许 WARN）；`1` 有 FAIL；`2` 路径/参数错误。WARN（模板占位符、参赛前缀未证实、zipalign 缺失等）需人工逐条确认。
 - 审计 monorepo 时 `gradle-root` 传含 `settings.gradle(.kts)` 的目录（如 `android/`）；复制校验器到其他仓时须连同 `vibelab_rules.json` 放在同一 `tools/` 目录（也可用环境变量 `VIBELAB_RULES_JSON` 指定规则文件）。
 
