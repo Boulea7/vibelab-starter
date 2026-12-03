@@ -1,17 +1,25 @@
 #!/usr/bin/env python3
 """VibeLab Starter store-material pipeline.
 
-Produces the PICO Vibe Lab / Space Program marketing images from a screenshot and
-the bundled SIL-OFL Noto Sans SC font (no network, no Node):
+Produces the PICO Vibe Lab / Space Program marketing images from the JVM-rendered
+real Compose screens and the bundled SIL-OFL Noto Sans SC font (no network, no
+Node):
 
   store/poster-2560x1440.jpg        required wide poster, exact 2560x1440 JPG <= 5 MiB
   store/detail-1.jpg                required detail image, exact 2560x1440 JPG <= 5 MiB
   store/square-poster-1024.jpg      Space Program square poster, 1024x1024 JPG <= 5 MiB
 
-Pass a real headset screenshot with --screenshot (any size; it is cover-fitted into
-the glass frame). Without --screenshot the script renders a clean mock of the Hello
-Space two-window UI so the committed template ships spec-valid placeholder material;
-replace it with a real capture before your own submission.
+Default source selection (no flags): the script first looks for the real Compose
+screens rendered by `./gradlew :app:recordStoreScreens` into
+`store/screens/real-*.png` and composites `real-hello-zh.png` into the wide
+poster and `real-windows-zh.png` into detail-1 (aspect-matched frames, no
+cropping of the UI). When those files are absent it falls back to the built-in
+clean mock of the Hello Space two-window UI so the template still ships
+spec-valid placeholder material, and prints/stamps the notice
+「当前为示意界面」.
+
+Pass a real headset screenshot with --screenshot (any size; it is cover-fitted
+into the glass frame) to override the poster/detail source for both images.
 
 Requirements: Pillow. Install into a virtualenv (recommended on Homebrew/uv
 Python, which is PEP 668 externally managed):
@@ -257,6 +265,48 @@ def rounded_frame(
         )
 
 
+def aspect_fit_box(
+    area: tuple[int, int, int, int], image_size: tuple[int, int]
+) -> tuple[int, int, int, int]:
+    """Largest box inside ``area`` with the same aspect ratio as the image.
+
+    Used for the JVM-rendered 16:9-ish screens so the glass frame matches the
+    capture and ``rounded_frame``'s cover fit crops nothing meaningful.
+    """
+    ax0, ay0, ax1, ay1 = area
+    aw, ah = ax1 - ax0, ay1 - ay0
+    iw, ih = image_size
+    image_ar = iw / max(1, ih)
+    area_ar = aw / max(1, ah)
+    if area_ar > image_ar:
+        fh = ah
+        fw = round(fh * image_ar)
+    else:
+        fw = aw
+        fh = round(fw / image_ar)
+    x0 = ax0 + (aw - fw) // 2
+    y0 = ay0 + (ah - fh) // 2
+    return (x0, y0, x0 + fw, y0 + fh)
+
+
+SCHEMATIC_NOTICE = "当前为示意界面 · 非真实截图"
+
+
+def draw_schematic_badge(
+    canvas: Image.Image, font_path: Path | None, *, right: int, top: int
+) -> None:
+    """Stamp the fallback notice on artwork built from the schematic mock."""
+    d = ImageDraw.Draw(canvas)
+    font = load_font(30, 600, font_path)
+    text_w = text_width(d, SCHEMATIC_NOTICE, font)
+    pad_x, height = 28, 64
+    width = int(text_w) + pad_x * 2
+    x0 = right - width
+    y0 = top
+    rounded_pill(d, (x0, y0, x0 + width, y0 + height), fill=INK + (235,), radius=height // 2)
+    d.text((x0 + pad_x, y0 + 14), SCHEMATIC_NOTICE, font=font, fill=WHITE)
+
+
 # --------------------------------------------------------------------------- #
 # Built-in mock of the Hello Space two-window UI (placeholder screenshot)
 # --------------------------------------------------------------------------- #
@@ -358,7 +408,8 @@ def render_mock_screenshot(w: int, h: int, font_path: Path | None = None) -> Ima
 # --------------------------------------------------------------------------- #
 
 def make_wide_poster(screenshot: Image.Image | None, font_path: Path | None,
-                     title_zh: str, title_en: str, subtitle: str) -> Image.Image:
+                     title_zh: str, title_en: str, subtitle: str,
+                     match_aspect: bool = False, schematic: bool = False) -> Image.Image:
     canvas = gradient_bg((W, H)).convert("RGBA")
     add_glows(canvas)
     d = ImageDraw.Draw(canvas)
@@ -404,10 +455,15 @@ def make_wide_poster(screenshot: Image.Image | None, font_path: Path | None,
            font=font_footer, fill=INK_MUTED)
 
     # Right-side glass frame with screenshot/mock.
-    frame_box = (1230, 300, 2420, 1080)
+    frame_area = (1230, 300, 2420, 1080)
+    frame_box = frame_area
+    if match_aspect and screenshot is not None:
+        # Real JVM screens are ~16:9; match the frame to their aspect so the
+        # cover fit never crops the header or the bottom action pill.
+        frame_box = aspect_fit_box(frame_area, screenshot.size)
     decorative_rings(canvas, (1180, 240, 2470, 1140))
     shot = screenshot if screenshot is not None else render_mock_screenshot(
-        frame_box[2] - frame_box[0], frame_box[3] - frame_box[1], font_path
+        frame_area[2] - frame_area[0], frame_area[3] - frame_area[1], font_path
     )
     rounded_frame(canvas, shot, frame_box, radius=44)
 
@@ -416,11 +472,15 @@ def make_wide_poster(screenshot: Image.Image | None, font_path: Path | None,
     rounded_pill(d, (1230, 1110, 1760, 1180), fill=INK + (235,), radius=35)
     d.text((1262, 1126), "主窗口 + 独立第二窗口", font=cap_font, fill=WHITE)
 
+    if schematic:
+        draw_schematic_badge(canvas, font_path, right=W - 150, top=64)
+
     return canvas.convert("RGB")
 
 
 def make_detail(screenshot: Image.Image | None, font_path: Path | None,
-                caption_zh: str, caption_en: str) -> Image.Image:
+                caption_zh: str, caption_en: str,
+                match_aspect: bool = False, schematic: bool = False) -> Image.Image:
     canvas = gradient_bg((W, H), (255, 255, 255), (228, 238, 255)).convert("RGBA")
     add_glows(canvas)
     d = ImageDraw.Draw(canvas)
@@ -429,11 +489,16 @@ def make_detail(screenshot: Image.Image | None, font_path: Path | None,
     d.text((110, 70), caption_zh, font=font_cap, fill=INK)
     d.text((114, 196), caption_en, font=font_cap_en, fill=ACCENT)
 
-    frame_box = (80, 290, 2480, 1360)
+    frame_area = (80, 290, 2480, 1360)
+    frame_box = frame_area
+    if match_aspect and screenshot is not None:
+        frame_box = aspect_fit_box(frame_area, screenshot.size)
     shot = screenshot if screenshot is not None else render_mock_screenshot(
-        frame_box[2] - frame_box[0], frame_box[3] - frame_box[1], font_path
+        frame_area[2] - frame_area[0], frame_area[3] - frame_area[1], font_path
     )
     rounded_frame(canvas, shot, frame_box, radius=40)
+    if schematic:
+        draw_schematic_badge(canvas, font_path, right=W - 80, top=H - 72)
     return canvas.convert("RGB")
 
 
@@ -475,6 +540,27 @@ def save_jpg_limited(image: Image.Image, path: Path, max_bytes: int) -> int:
     raise RuntimeError("could not compress JPEG under limit")
 
 
+def discover_real_screens(root: Path) -> dict[str, Path]:
+    """Map ``store/screens/real-*.png`` file names to paths (JVM renders)."""
+    screens_dir = root / "store" / "screens"
+    if not screens_dir.is_dir():
+        return {}
+    return {
+        path.name: path
+        for path in sorted(screens_dir.glob("real-*.png"))
+        if path.is_file()
+    }
+
+
+def pick_real_screen(screens: dict[str, Path], *preferred: str) -> Path | None:
+    """Pick the first existing canonical role name, else any real-*.png."""
+    for name in preferred:
+        path = screens.get(name)
+        if path is not None:
+            return path
+    return next(iter(screens.values()), None)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Generate Vibe Lab poster/detail/square JPGs.")
     default_root = Path(__file__).resolve().parent.parent
@@ -499,18 +585,54 @@ def main(argv: list[str] | None = None) -> int:
     font_path = args.font.resolve() if args.font else None
 
     screenshot = None
+    detail_screenshot = None
+    match_aspect = False
+    schematic = False
     if args.screenshot is not None:
         shot_path = args.screenshot.resolve()
         if not shot_path.exists():
             print(f"ERROR: screenshot not found: {shot_path}", file=sys.stderr)
             return 2
         screenshot = Image.open(shot_path)
-        print(f"[..] using screenshot {shot_path} ({screenshot.size})")
+        detail_screenshot = screenshot
+        print(f"[..] using --screenshot {shot_path} ({screenshot.size})")
     else:
-        print("[..] no --screenshot given; rendering built-in Hello Space mock placeholder")
+        real_screens = discover_real_screens(root)
+        hero_path = pick_real_screen(
+            real_screens,
+            "real-hello-zh.png",
+            "real-hello-en.png",
+            "real-craft-zh.png",
+            "real-windows-zh.png",
+        )
+        detail_path = pick_real_screen(
+            real_screens,
+            "real-windows-zh.png",
+            "real-hello-zh.png",
+            "real-second-window-zh.png",
+            "real-craft-zh.png",
+        )
+        if hero_path is not None and detail_path is not None:
+            screenshot = Image.open(hero_path)
+            detail_screenshot = Image.open(detail_path)
+            match_aspect = True
+            print(f"[..] poster hero <- {hero_path.relative_to(root)} ({screenshot.size})")
+            print(f"[..] detail-1   <- {detail_path.relative_to(root)} ({detail_screenshot.size})")
+            print("[..] compositing real Compose screens rendered on the JVM (store/screens/real-*.png)")
+        else:
+            schematic = True
+            print("[WARN] 未找到 store/screens/real-*.png；退回内置 Hello Space 示意画法（当前为示意界面）。")
+            print("       生成真实截图：JAVA_HOME=$HOME/.local/share/mise/installs/java/temurin-21 "
+                  "ANDROID_HOME=$HOME/Library/Android/sdk ./gradlew :app:recordStoreScreens")
 
-    poster = make_wide_poster(screenshot, font_path, args.title, args.title_en, args.subtitle)
-    detail = make_detail(screenshot, font_path, args.caption, args.caption_en)
+    poster = make_wide_poster(
+        screenshot, font_path, args.title, args.title_en, args.subtitle,
+        match_aspect=match_aspect, schematic=schematic,
+    )
+    detail = make_detail(
+        detail_screenshot, font_path, args.caption, args.caption_en,
+        match_aspect=match_aspect, schematic=schematic,
+    )
 
     icon = None
     for candidate in (root / "store/icon-1024.jpg",
@@ -532,12 +654,21 @@ def main(argv: list[str] | None = None) -> int:
             size_ok = check.size == expected_size
         size_ok = size_ok and nbytes <= MAX_JPG_BYTES
         ok = ok and size_ok
-        print(f"[{'ok' if size_ok else 'FAIL'}] {path.relative_to(root)} "
+        try:
+            shown_path: Path | str = path.relative_to(root)
+        except ValueError:
+            # --out-dir may point outside --root (e.g. a /tmp verification run).
+            shown_path = path
+        print(f"[{'ok' if size_ok else 'FAIL'}] {shown_path} "
               f"{expected_size[0]}x{expected_size[1]} JPEG {nbytes // 1024} KiB (limit 5 MiB)")
     if not ok:
         print("ERROR: poster pipeline verification failed.", file=sys.stderr)
         return 1
-    print("Poster pipeline complete. Replace the mock detail image with a real headset screenshot before submission.")
+    if schematic:
+        print("Poster pipeline complete with the built-in schematic mock（当前为示意界面）; "
+              "run :app:recordStoreScreens and re-run this script to ship real screens.")
+    else:
+        print("Poster pipeline complete: poster/detail/square use the real JVM-rendered Compose screens.")
     return 0
 
 

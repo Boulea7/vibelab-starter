@@ -93,7 +93,19 @@ fun mainApp(scope: SpatialAppScope) =
             enableMaterialBackground = true,
         ) {
             PicoTheme {
-                SecondWindowContent(controller = HelloStarterController.shared)
+                // Read the Spatial navigator in the same WindowContainer composition
+                // scope as before; the extracted content composable stays free of
+                // Spatial-only CompositionLocals so it can be rendered on the JVM.
+                val navigator = LocalSpatialNavigator.current
+                SecondWindowContent(
+                    controller = HelloStarterController.shared,
+                    onClose = {
+                        runCatching {
+                            navigator.closeWindowContainer(SECOND_WINDOW_ID, SECOND_WINDOW_ID)
+                        }
+                        HelloStarterController.shared.markSecondWindowClosed()
+                    },
+                )
             }
         }
     }
@@ -113,108 +125,41 @@ private fun HelloWorkspaceRoot(
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
-        // 1. Primary clean white liquid-glass content surface.
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(SpatialTokens.WindowPadding)
-                .spatialGlassSurface(
-                    shape = RoundedCornerShape(SpatialTokens.RadiusWindow),
-                    fill = SpatialTokens.GlassWindow,
-                    opaque = controller.opaqueSurfaces,
-                )
-                .padding(SpatialTokens.WindowPadding),
-            verticalArrangement = Arrangement.spacedBy(SpatialTokens.SectionGap),
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Icon(
-                        imageVector = PicoIcons.Filled.Cube,
-                        contentDescription = null,
-                        tint = SpatialTokens.AccentSurface,
-                        modifier = Modifier.size(28.dp),
-                    )
-                    Text(
-                        text = copy.brandWordmark,
-                        fontSize = SpatialTokens.MetaSize,
-                        fontWeight = SpatialTokens.StrongWeight,
-                        color = SpatialTokens.TextMuted,
+        // 1. Primary clean white liquid-glass content surface. The exact panel
+        // content tree is extracted into [HelloWorkspaceContent] so the JVM
+        // screenshot tests render the real UI without the Spatial window hosts.
+        HelloWorkspaceContent(
+            controller = controller,
+            copy = copy,
+            onGreet = {
+                haptic.commitPinch()
+                audioCue.playCommitCue()
+                controller.recordGreeting()
+            },
+            onPlaySound = {
+                haptic.confirmSelection()
+                audioCue.playCommitCue()
+                controller.recordAudioCue()
+            },
+            onChooseOpaque = controller::chooseOpaqueSurfaces,
+            onOpenSecondWindow = {
+                haptic.confirmSelection()
+                audioCue.playSelectionCue()
+                controller.markSecondWindowOpened()
+                runCatching {
+                    navigator.openWindowContainer(
+                        SECOND_WINDOW_ID,
+                        SECOND_WINDOW_ID,
+                        Bundle(),
                     )
                 }
-                Text(
-                    text = copy.headings[controller.activeRoute].orEmpty(),
-                    fontSize = SpatialTokens.DisplaySize,
-                    fontWeight = SpatialTokens.StrongWeight,
-                    color = SpatialTokens.TextPrimary,
-                )
-            }
-
-            AnimatedContent(
-                targetState = controller.activeRoute,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                transitionSpec = {
-                    fadeIn(SpatialTokens.contentSpring()) togetherWith
-                        fadeOut(SpatialTokens.contentSpring())
-                },
-                label = "helloRouteTransition",
-            ) { route ->
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
-                ) {
-                    when (route) {
-                        HelloRoute.HELLO -> HelloGreetingCard(
-                            copy = copy,
-                            count = controller.greetingCount,
-                            onGreet = {
-                                haptic.commitPinch()
-                                audioCue.playCommitCue()
-                                controller.recordGreeting()
-                            },
-                            onPlaySound = {
-                                haptic.confirmSelection()
-                                audioCue.playCommitCue()
-                                controller.recordAudioCue()
-                            },
-                        )
-
-                        HelloRoute.CRAFT -> CraftCard(
-                            copy = copy,
-                            opaqueSurfaces = controller.opaqueSurfaces,
-                            onChooseOpaque = controller::chooseOpaqueSurfaces,
-                        )
-
-                        HelloRoute.WINDOWS -> WindowsCard(
-                            copy = copy,
-                            onOpenSecondWindow = {
-                                haptic.confirmSelection()
-                                audioCue.playSelectionCue()
-                                controller.markSecondWindowOpened()
-                                runCatching {
-                                    navigator.openWindowContainer(
-                                        SECOND_WINDOW_ID,
-                                        SECOND_WINDOW_ID,
-                                        Bundle(),
-                                    )
-                                }
-                            },
-                            onOpenInspector = {
-                                haptic.confirmSelection()
-                                audioCue.playClickCue()
-                                controller.openInspector()
-                            },
-                        )
-                    }
-                }
-            }
-        }
+            },
+            onOpenInspector = {
+                haptic.confirmSelection()
+                audioCue.playClickCue()
+                controller.openInspector()
+            },
+        )
 
         // 2. Native PICO Spatial Compose leading vertical TabBar.
         TabBar(followViewpoints = followPoints) {
@@ -283,60 +228,25 @@ private fun HelloWorkspaceRoot(
             cornerRadius = SpatialTokens.RadiusPill,
             enableMaterialBackground = !controller.opaqueSurfaces,
         ) {
-            Row(
-                modifier = Modifier
-                    .spatialGlassSurface(
-                        shape = RoundedCornerShape(SpatialTokens.RadiusPill),
-                        fill = SpatialTokens.GlassPill,
-                        opaque = controller.opaqueSurfaces,
-                    )
-                    .padding(horizontal = 20.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
-            ) {
-                Text(
-                    text = controller.statusText,
-                    fontSize = SpatialTokens.MetaSize,
-                    fontWeight = SpatialTokens.BodyWeight,
-                    color = SpatialTokens.TextSecondary,
-                )
-                Button(
-                    onClick = {
-                        haptic.confirmSelection()
-                        audioCue.playClickCue()
-                        controller.toggleInspector()
-                    },
-                    modifier = Modifier.spatialHitTarget(),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = SpatialTokens.GlassSurface,
-                        contentColor = SpatialTokens.TextPrimary,
-                    ),
-                ) {
-                    Text(
-                        text = copy.ornamentInspector,
-                        fontSize = SpatialTokens.MetaSize,
-                        fontWeight = SpatialTokens.StrongWeight,
-                    )
-                }
-                Button(
-                    onClick = {
-                        haptic.confirmSelection()
-                        audioCue.playSelectionCue()
-                        controller.toggleLocale()
-                    },
-                    modifier = Modifier.spatialHitTarget(),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = SpatialTokens.AccentSurface,
-                        contentColor = SpatialTokens.AccentInk,
-                    ),
-                ) {
-                    Text(
-                        text = copy.ornamentLangToggle,
-                        fontSize = SpatialTokens.MetaSize,
-                        fontWeight = SpatialTokens.StrongWeight,
-                    )
-                }
-            }
+            // The exact ornament content tree is extracted as [HelloStatusPill]
+            // so the JVM screenshot tests can render the real action bar without
+            // the Spatial-only Augment host and haptic/audio CompositionLocals.
+            HelloStatusPill(
+                statusText = controller.statusText,
+                inspectorLabel = copy.ornamentInspector,
+                localeToggleLabel = copy.ornamentLangToggle,
+                opaque = controller.opaqueSurfaces,
+                onToggleInspector = {
+                    haptic.confirmSelection()
+                    audioCue.playClickCue()
+                    controller.toggleInspector()
+                },
+                onToggleLocale = {
+                    haptic.confirmSelection()
+                    audioCue.playSelectionCue()
+                    controller.toggleLocale()
+                },
+            )
         }
 
         // 4. Native PICO 6.3.4 right Subwindow inspector (lifecycle + back dismiss).
@@ -364,6 +274,170 @@ private fun HelloWorkspaceRoot(
                     },
                 )
             }
+        }
+    }
+}
+
+/**
+ * Exact content tree of the main `MainPlanarWindow` panel: the brand header,
+ * the route heading and the animated HELLO / CRAFT / WINDOWS cards inside the
+ * white liquid-glass surface.
+ *
+ * Extracted from [HelloWorkspaceRoot] so the Roborazzi/Robolectric JVM screenshot
+ * tests render the real UI (same cards, tokens and copy) without the Spatial-only
+ * `DefaultWindowContainer` / `TabBar` hosts and the haptic/audio/navigator
+ * CompositionLocals, which do not exist on the JVM. Production behavior is
+ * unchanged: [HelloWorkspaceRoot] wires the same callbacks to the same lambdas.
+ */
+@Composable
+internal fun HelloWorkspaceContent(
+    controller: HelloStarterController,
+    copy: HelloCopy,
+    onGreet: () -> Unit,
+    onPlaySound: () -> Unit,
+    onChooseOpaque: (Boolean) -> Unit,
+    onOpenSecondWindow: () -> Unit,
+    onOpenInspector: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(SpatialTokens.WindowPadding)
+            .spatialGlassSurface(
+                shape = RoundedCornerShape(SpatialTokens.RadiusWindow),
+                fill = SpatialTokens.GlassWindow,
+                opaque = controller.opaqueSurfaces,
+            )
+            .padding(SpatialTokens.WindowPadding),
+        verticalArrangement = Arrangement.spacedBy(SpatialTokens.SectionGap),
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = PicoIcons.Filled.Cube,
+                    contentDescription = null,
+                    tint = SpatialTokens.AccentSurface,
+                    modifier = Modifier.size(28.dp),
+                )
+                Text(
+                    text = copy.brandWordmark,
+                    fontSize = SpatialTokens.MetaSize,
+                    fontWeight = SpatialTokens.StrongWeight,
+                    color = SpatialTokens.TextMuted,
+                )
+            }
+            Text(
+                text = copy.headings[controller.activeRoute].orEmpty(),
+                fontSize = SpatialTokens.DisplaySize,
+                fontWeight = SpatialTokens.StrongWeight,
+                color = SpatialTokens.TextPrimary,
+            )
+        }
+
+        AnimatedContent(
+            targetState = controller.activeRoute,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            transitionSpec = {
+                fadeIn(SpatialTokens.contentSpring()) togetherWith
+                    fadeOut(SpatialTokens.contentSpring())
+            },
+            label = "helloRouteTransition",
+        ) { route ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
+            ) {
+                when (route) {
+                    HelloRoute.HELLO -> HelloGreetingCard(
+                        copy = copy,
+                        count = controller.greetingCount,
+                        onGreet = onGreet,
+                        onPlaySound = onPlaySound,
+                    )
+
+                    HelloRoute.CRAFT -> CraftCard(
+                        copy = copy,
+                        opaqueSurfaces = controller.opaqueSurfaces,
+                        onChooseOpaque = onChooseOpaque,
+                    )
+
+                    HelloRoute.WINDOWS -> WindowsCard(
+                        copy = copy,
+                        onOpenSecondWindow = onOpenSecondWindow,
+                        onOpenInspector = onOpenInspector,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Exact content tree of the native PICO bottom [Augment] ornament: the live
+ * status line plus the inspector and locale toggle actions. Extracted for the
+ * JVM screenshot pipeline; [HelloWorkspaceRoot] hosts it inside the real
+ * [Augment] with the same callbacks.
+ */
+@Composable
+internal fun HelloStatusPill(
+    statusText: String,
+    inspectorLabel: String,
+    localeToggleLabel: String,
+    opaque: Boolean,
+    onToggleInspector: () -> Unit,
+    onToggleLocale: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .spatialGlassSurface(
+                shape = RoundedCornerShape(SpatialTokens.RadiusPill),
+                fill = SpatialTokens.GlassPill,
+                opaque = opaque,
+            )
+            .padding(horizontal = 20.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
+    ) {
+        Text(
+            text = statusText,
+            fontSize = SpatialTokens.MetaSize,
+            fontWeight = SpatialTokens.BodyWeight,
+            color = SpatialTokens.TextSecondary,
+        )
+        Button(
+            onClick = onToggleInspector,
+            modifier = Modifier.spatialHitTarget(),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = SpatialTokens.GlassSurface,
+                contentColor = SpatialTokens.TextPrimary,
+            ),
+        ) {
+            Text(
+                text = inspectorLabel,
+                fontSize = SpatialTokens.MetaSize,
+                fontWeight = SpatialTokens.StrongWeight,
+            )
+        }
+        Button(
+            onClick = onToggleLocale,
+            modifier = Modifier.spatialHitTarget(),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = SpatialTokens.AccentSurface,
+                contentColor = SpatialTokens.AccentInk,
+            ),
+        ) {
+            Text(
+                text = localeToggleLabel,
+                fontSize = SpatialTokens.MetaSize,
+                fontWeight = SpatialTokens.StrongWeight,
+            )
         }
     }
 }
@@ -541,11 +615,11 @@ private fun WindowsCard(
 }
 
 @Composable
-private fun SecondWindowContent(
+internal fun SecondWindowContent(
     controller: HelloStarterController,
+    onClose: () -> Unit,
 ) {
     val copy = controller.copy
-    val navigator = LocalSpatialNavigator.current
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -577,12 +651,7 @@ private fun SecondWindowContent(
             color = SpatialTokens.AccentSurface,
         )
         Button(
-            onClick = {
-                runCatching {
-                    navigator.closeWindowContainer(SECOND_WINDOW_ID, SECOND_WINDOW_ID)
-                }
-                controller.markSecondWindowClosed()
-            },
+            onClick = onClose,
             modifier = Modifier.spatialHitTarget(),
             colors = ButtonDefaults.buttonColors(
                 containerColor = SpatialTokens.AccentSurface,
@@ -599,7 +668,7 @@ private fun SecondWindowContent(
 }
 
 @Composable
-private fun InspectorSubwindowContent(
+internal fun InspectorSubwindowContent(
     copy: HelloCopy,
     opaqueSurfaces: Boolean,
     count: Int,

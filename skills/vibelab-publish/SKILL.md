@@ -162,6 +162,30 @@ python3 tools/make_poster.py --screenshot store/source/你的截图.png \
 # 产物：store/poster-2560x1440.jpg、store/detail-1.jpg、store/square-poster-1024.jpg
 ```
 
+**模板默认自带 JVM 真实 Compose 截图管线**（2026-12-04 起；Fork 后无需头显/adb 即可出真实门店图）：
+
+```sh
+# 渲染 app/src/test/.../screenshot/StoreScreenScreenshotTest.kt 的真实界面到 store/screens/real-*.png
+JAVA_HOME=$HOME/.local/share/mise/installs/java/temurin-21 \
+ANDROID_HOME=$HOME/Library/Android/sdk \
+  ./gradlew --no-daemon :app:recordStoreScreens   # 首次解析依赖可去掉 --offline
+.venv/bin/python tools/make_poster.py             # 默认优先合成 store/screens/real-*.png
+```
+
+`make_poster.py` 无参数时优先用 `store/screens/real-*.png`（海报 hero=`real-hello-zh.png`、
+detail-1=`real-windows-zh.png`，画框按截图宽高比匹配）；缺图才退回内置示意画法，并在控制台
+与图面标注「当前为示意界面」。两个必守的坑：
+
+- `app/src/test/resources/robolectric.properties` 必须 `graphicsMode=NATIVE`，否则 Roborazzi
+  静默输出层级示意图而非真实渲染（测试仍绿）。
+- Roborazzi/roborazzi-compose 锁 **1.49.0**（配 Robolectric 4.18.1、androidx.test:core 1.6.1，
+  全为 testImplementation 不进 APK）；1.8x 的 Kotlin 2.3 元数据与本仓 Kotlin 2.1.20 不兼容。
+  另需 `isIncludeAndroidResources=true`、Test JVM 加三个 `--add-opens java.base/{io,lang,util}`，
+  尺寸校验直接读 PNG IHDR（BitmapFactory 在 Robolectric/JDK21 下会 InaccessibleObjectException）。
+  Spatial 宿主（TabBar/Augment/Subwindow/WindowContainer/navigator/haptic/audio locals）不进 JVM
+  树：把窗口内部内容抽成 internal composable、用仓库自己的 controller 样例状态、动作传空 lambda，
+  不得为渲染删掉真实 UI。
+
 `make_icon.py`/`make_poster.py` 依赖 Pillow。在 Homebrew/uv 等 PEP 668
 externally-managed Python 上 `pip install --user` 会被拒，优先建虚拟环境：
 `python3 -m venv .venv && .venv/bin/pip install pillow`，然后用
@@ -186,6 +210,12 @@ ANDROID_HOME="$HOME/Library/Android/sdk" \
 JAVA_HOME="$HOME/.local/share/mise/installs/java/temurin-21" \
 ANDROID_HOME="$HOME/Library/Android/sdk" \
   ./gradlew --offline assembleRelease
+
+# 模板默认验收：debug 构建 + 全部 JVM 单元测试（含 6 个 Roborazzi 真实截图用例；
+# 测试内 PNG 写到 app/build/store-screens，不碰 store/screens）
+JAVA_HOME="$HOME/.local/share/mise/installs/java/temurin-21" \
+ANDROID_HOME="$HOME/Library/Android/sdk" \
+  ./gradlew --offline assembleDebug testDebugUnitTest
 
 # 仅本机头显调试时给 release 挂 debug 签名（默认关闭，CI/云不启用）
 ./gradlew assembleRelease -Pvibelab.localDebugSigning=true

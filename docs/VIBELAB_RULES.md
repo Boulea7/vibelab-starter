@@ -167,6 +167,17 @@
 - 不要在 Unity Preferences 自行替换 NDK/Gradle；指向本机 Unity 安装目录的路径保持原样；预留 ≥15 GB 磁盘。
 - 完整 Agent 操作契约（含 `.vibelab-prebuilt.json` schema、交换 journal 状态机）见官方要求页附录。【官方明文】[提交要求](https://developer-cn.picoxr.com/document/distribute/pico-vibelab-requirements/)（页面内嵌 Prompt v1.5，版本标注 2026-10-19）。
 
+### 3.7 模板默认的 JVM 真实界面截图管线（2026-12-04 落地）
+
+`vibelab-starter` 把「在 JVM 上渲染真实 Compose 界面、产出商店截图」做成默认能力，Fork 后无需头显/adb 即可出真实门店图（已在 lamp-letters-xr 试点提交 9bc5631 与 cloudbreath/gaze-repel/wordspace 三个衍生应用验证）：
+
+- 依赖全部 `testImplementation`，不进 APK：Roborazzi + `roborazzi-compose` **1.49.0**、Robolectric **4.18.1**、`androidx.test:core` **1.6.1**、JUnit 4.13.2。**版本坑**：Roborazzi 1.8x 携带 Kotlin 2.3 元数据，本仓 Kotlin 2.1.20 编译器无法读取；Kotlin 版本升级前不得升到 1.8x。
+- `app/src/test/resources/robolectric.properties` 必须写 `graphicsMode=NATIVE`；否则 Roborazzi 静默输出层级示意图而非真实渲染，测试照样通过。
+- `testOptions.unitTests.isIncludeAndroidResources = true`；Test 任务加 `--add-opens java.base/java.io=ALL-UNNAMED`、`java.base/java.lang=ALL-UNNAMED`、`java.base/java.util=ALL-UNNAMED`（JDK 21 Robolectric 反射）；测试用读 PNG IHDR 的方式校验尺寸（`BitmapFactory` 在 Robolectric 下触发 InaccessibleObjectException）。
+- 每个 Spatial 窗口把内部内容抽成 `internal` composable（调用点行为不变），测试用仓库自己的 controller/状态与样例数据、动作传空 lambda；Spatial 面板/导航/触觉/音效的 CompositionLocal（`Augment`/`Subwindow`/`TabBar`/`WindowContainer`/`LocalSpatialNavigator`/haptic/audio）不进 JVM 树，但不替换或删除真实 UI。
+- `:app:recordStoreScreens` 任务只跑 `...screenshot.*` 测试并把 `real-*.png` 写到 `store/screens/`；普通 `testDebugUnitTest` 写到 `app/build/store-screens/`，不污染跟踪物料。首次解析依赖可不带 `--offline`，之后可离线。
+- `tools/make_poster.py` 默认优先合成 `store/screens/real-*.png`（海报用 `real-hello-zh.png`、detail-1 用 `real-windows-zh.png`，按截图宽高比匹配画框避免裁切）；缺图时退回原示意画法并在控制台与图面提示「当前为示意界面」。
+
 ---
 
 ## 4. `vibelab.yaml` 完整 Schema
