@@ -61,19 +61,25 @@ python3 -I tools/vibelab_check.py <gradle-root> --apk <apk> --json
 
 - 裸命令的 APK 自动探测只认磁盘上真实存在的产物；未构建时安静跳过 APK 检查，
   并保留 `build.apk_path` 不存在的 WARN 提示先构建。`--apk` 始终优先。
-- APK 时效检查 `apk_stale`（WARN，不阻断；checker 1.2.2 只比较构建输入，
-  1.2.1 引入该口径、1.2.2 排除测试源集）：
-  仅当 APK mtime 旧于构建输入的最新受跟踪文件 mtime（git 仓 `git ls-files`
-  限定 `app/` 主源码与构建脚本、根 `*.gradle(.kts)`、`settings.gradle(.kts)`、
-  `gradle.properties`、`gradle/`，并以 `:(exclude)` 排除 `app/src/test`、
-  `app/src/androidTest`、`app/src/testDebug*`、`app/src/testRelease*` 与
-  Roborazzi/截图产物；非 git 仓回退文件系统遍历并过滤同样规格）或最新触及
-  这些路径的提交时间（`git log -1 --format=%ct -- <构建输入路径> <exclude
-  pathspec>`，只改测试的提交不计）时 WARN，消息点名最新构建输入文件与时间并
-  给出 `./gradlew assembleRelease` 重建命令。不再使用 plain HEAD 时间；
-  测试源集、`docs/`、`store/`、`tools/`、README、`*.md`、`build/` 产物与
-  `vibelab.yaml` 清单不参与，docs-only 提交、只改测试的提交或 rebase 改写
-  提交时间不会误报（只改 `app/src/test/...` 时 Gradle 不重打包 APK）。
+- APK 时效检查 `apk_stale`（WARN，不阻断；checker 1.2.3 起**只按构建输入文件
+  mtime 判定**，2 秒容差；1.2.1 引入构建输入口径、1.2.2 排除测试源集、
+  1.2.3 把提交时间降为仅信息展示）：
+  仅当 APK mtime 旧于构建输入的最新受跟踪文件 mtime 超过 2 秒（git 仓
+  `git ls-files` 限定 `app/` 主源码与构建脚本、根 `*.gradle(.kts)`、
+  `settings.gradle(.kts)`、`gradle.properties`、`gradle/`，并以 `:(exclude)`
+  排除 `app/src/test`、`app/src/androidTest`、`app/src/testDebug*`、
+  `app/src/testRelease*` 与 Roborazzi/截图产物；非 git 仓回退文件系统遍历并
+  过滤同样规格）时 WARN，消息点名最新构建输入文件与时间并给出
+  `./gradlew assembleRelease` 重建命令。最新触及这些路径的提交时间
+  （`git log -1 --format=%ct -- <构建输入路径> <exclude pathspec>`，只改
+  测试的提交不计）仍显示在消息中，但明确标注「仅信息展示，不参与时效判定」：
+  「先构建 APK 再提交」是正常流程，提交晚于 APK 不代表构建后文件有变
+  （spatialfiles-xr 5564cc5：APK 08:10:07、最新输入文件 08:09:10，提交
+  08:11:23 旧逻辑误报）；checkout/pull/rebase 改文件内容会更新 mtime，文件
+  口径已覆盖。测试源集、`docs/`、`store/`、`tools/`、README、`*.md`、
+  `build/` 产物与 `vibelab.yaml` 清单不参与，构建后提交、docs-only 提交、
+  只改测试的提交或 rebase 改写提交时间不会误报（只改 `app/src/test/...`
+  时 Gradle 不重打包 APK）。
   看到该 WARN 必须先重新构建，再采信 zipalign/ELF/体积等 APK 结论。
   APK 不存在时不产生此消息。
 
@@ -82,13 +88,15 @@ python3 -I tools/vibelab_check.py <gradle-root> --apk <apk> --json
   CI 中应把 FAIL 作为阻断；WARN（占位符、网页/CLI 长度口径差异、参赛前缀等）
   要逐条人工确认。
 - 修改检查器后运行自测：`python3 -I tools/test_vibelab_check.py`
-  （51 个 unittest，夹具在临时目录生成，含 APK 自动探测、合成 ELF 对齐与
+  （53 个 unittest，夹具在临时目录生成，含 APK 自动探测、合成 ELF 对齐与
   APK 时效用例：新鲜 PASS、过期 WARN 点名文件、无 git 回退、docs-only 提交
   PASS、app 源码/版本目录变更 WARN、rebase 式 HEAD 时间变新但输入未变 PASS、
+  构建后提交（提交时间新于 APK、构建输入文件 mtime 旧于 APK）PASS 且提交
+  标注为仅信息不参与判定、2 秒 mtime 容差边界（新 1 秒 PASS / 新 5 秒 WARN）、
   只改 app/src/test（含 androidTest/testDebug/Roborazzi 产物）PASS 且最新
   输入提交排除测试提交、改 app/src/main 仍 WARN；
   断行核心另有 `python3 -I tools/test_cjk_wrap.py` 覆盖避头尾；
-  也可 `python3 -I -m unittest discover -s tools -p 'test_*.py'`）。
+  也可 `python3 -I -m unittest discover -s tools`）。
 
 推荐循环：**构建 → 带 `--apk` 跑检查 → 按 FAIL 修复 → 重新构建 → 复跑直到
 0 FAIL → 处理 WARN → 人类填写真实信息并提交**。

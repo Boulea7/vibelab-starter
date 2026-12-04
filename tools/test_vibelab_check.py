@@ -780,7 +780,10 @@ class AutoDetectApkTests(unittest.TestCase):
 
 
 class ApkStalenessTests(unittest.TestCase):
-    """apk_stale：APK mtime 与构建输入（文件 mtime / 触及输入的提交）的时效比较。"""
+    """apk_stale：1.2.3 起只按最新构建输入文件 mtime（2 秒容差）判定；
+
+    最新触及构建输入的提交时间仍收集并展示，但仅作信息、不参与判定。
+    """
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="vibelab-stale-test-")
@@ -1019,6 +1022,87 @@ class ApkStalenessTests(unittest.TestCase):
         self.assertEqual(len(findings), 1)
         self.assertEqual(findings[0].status, "PASS", msg=findings[0].message)
         self.assertIn("同步", findings[0].message)
+
+    def test_build_then_commit_commit_newer_but_file_mtimes_older_passes(self) -> None:
+        # 1.2.3 核心回归（spatialfiles-xr 5564cc5）：正常工作流「先构建 APK，
+        # 再提交」——APK 构建于 08:10:07，最新构建输入文件 mtime 08:09:10
+        # （早于 APK，APK 当前），但触及构建输入的提交在 08:11:23（晚于 APK）。
+        # 旧逻辑把提交时间当作判定信号而误报 WARN；1.2.3 只看文件 mtime，必须
+        # PASS，且提交仍出现在消息中并明确标注不参与判定。
+        now = time.time()
+        old_input = now - 100_000
+        apk_ts = now - 1_000
+        self._set_build_input_times(old_input)
+        os.utime(self.apk, (apk_ts, apk_ts))
+
+        self._git("init", "-q")
+        # 提交使用当前 committer 时间（晚于固定的 apk_ts 约 1000 秒），且该提交
+        # 触及 app/ 与根构建脚本等全部构建输入，复现「构建后提交」。
+        self._git_commit("feat(app): build apk then commit sources")
+
+        head_ct = self._git_head_ct()
+        input_ct, input_meta = self._git_input_commit()
+        self.assertGreater(head_ct, apk_ts, msg="前置条件：HEAD 时间应晚于 APK")
+        self.assertGreater(
+            input_ct, apk_ts,
+            msg="前置条件：触及构建输入的提交时间应晚于 APK（旧逻辑误报条件）",
+        )
+        self.assertIn("build apk then commit sources", input_meta)
+
+        fresh = vc.collect_build_input_freshness(self.root)
+        self.assertEqual(fresh.file_source, "git ls-files")
+        self.assertIsNotNone(fresh.file_ts)
+        self.assertLess(
+            fresh.file_ts, apk_ts,
+            msg=f"前置条件：最新构建输入文件 mtime 应早于 APK：{fresh.file_label}",
+        )
+        self.assertIsNotNone(fresh.commit_ts)
+        self.assertGreater(fresh.commit_ts, apk_ts)
+        # 容差常量与规则口径一致。
+        self.assertEqual(vc.STALENESS_MTIME_TOLERANCE_SECONDS, 2.0)
+
+        rep = self._run_check()
+        findings = self._staleness(rep)
+        self.assertEqual(len(findings), 1)
+        finding = findings[0]
+        self.assertEqual(finding.status, "PASS", msg=finding.message)
+        self.assertFalse(any(f.status == "WARN" for f in findings))
+        self.assertIn("同步", finding.message)
+        # 提交信号保留在消息里，但必须明确标注仅信息、不参与判定，并点名该提交。
+        self.assertIn("最新构建输入提交（仅信息展示，不参与时效判定）", finding.message)
+        self.assertIn("build apk then commit sources", finding.message)
+        self.assertIn("不影响时效判定", finding.message)
+        self.assertIn("先构建 APK 再提交", finding.message)
+        # 判定依据点名最新构建输入文件及其时间。
+        self.assertIn("最新构建输入文件", finding.message)
+
+    def test_mtime_tolerance_absorbs_granularity_and_flags_real_change(self) -> None:
+        # 2 秒容差：最新构建输入文件仅比 APK 新 1 秒（时间戳粒度/落盘误差）->
+        # PASS；同一文件新 5 秒（超过容差）-> WARN 并点名版本目录。
+        now = time.time()
+        apk_ts = now - 10_000
+        self._set_build_input_times(apk_ts - 1_000)
+        os.utime(self.apk, (apk_ts, apk_ts))
+        catalog = self.root / "gradle" / "libs.versions.toml"
+
+        near_ts = apk_ts + 1.0
+        os.utime(catalog, (near_ts, near_ts))
+        rep = self._run_check()
+        findings = self._staleness(rep)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].status, "PASS", msg=findings[0].message)
+        self.assertIn("容差", findings[0].message)
+
+        far_ts = apk_ts + 5.0
+        os.utime(catalog, (far_ts, far_ts))
+        rep = self._run_check()
+        findings = self._staleness(rep)
+        self.assertEqual(len(findings), 1)
+        finding = findings[0]
+        self.assertEqual(finding.status, "WARN", msg=finding.message)
+        self.assertIn("gradle/libs.versions.toml", finding.message)
+        self.assertIn("容差", finding.message)
+        self.assertIn("./gradlew assembleRelease", finding.hint)
 
     def test_version_catalog_changed_after_apk_warns(self) -> None:
         # 场景 (d)：gradle/libs.versions.toml（版本目录，构建输入）在 APK 之后

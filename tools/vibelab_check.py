@@ -17,14 +17,18 @@ vibelab_check.py — PICO Vibe Lab 提交前自检器（仅使用 Python 标准�
                      app/build/outputs/apk/{release/app-release-unsigned.apk,
                      release/app-release.apk, debug/app-debug.apk}；
                      找到即执行 APK 三项检查，找不到则只跑仓库/清单/物料静态检查。
-                     APK 存在时还会执行 apk_stale 时效检查：仅比较 Gradle 构建输入
-                     （app/ 模块的主源码与构建脚本、根 *.gradle(.kts)、
-                     settings.gradle(.kts)、gradle.properties、gradle/）的最新受跟踪
-                     文件 mtime 与最新触及这些路径的提交时间；app/src/test、
-                     app/src/androidTest、app/src/testDebug*、app/src/testRelease*
-                     测试源集与 Roborazzi/截图测试产物不参与（它们不进入 APK）。
-                     文档提交、只改测试的提交、rebase 改写 HEAD 时间等与 APK 构建
-                     输入无关的变化不再触发 WARN（不阻断），提示重新构建。
+                     APK 存在时还会执行 apk_stale 时效检查：WARN 仅当 Gradle 构建
+                     输入（app/ 模块的主源码与构建脚本、根 *.gradle(.kts)、
+                     settings.gradle(.kts)、gradle.properties、gradle/）中最新受跟踪
+                     文件的 mtime 比 APK mtime 新超过 2 秒容差（吸收文件系统时间戳
+                     粒度）；app/src/test、app/src/androidTest、app/src/testDebug*、
+                     app/src/testRelease* 测试源集与 Roborazzi/截图测试产物不参与
+                     （它们不进入 APK）。最新触及这些路径的提交时间仍会显示在消息中，
+                     但仅作信息、明确标注不参与判定——「先构建 APK、再提交」是正常
+                     工作流，提交时间必然晚于 APK，而提交时刻不说明构建后工作区文件
+                     是否变化（checkout/pull/rebase 改内容会更新文件 mtime，文件口径
+                     已覆盖）。文档提交、只改测试的提交、构建后提交、rebase 改写时间
+                     等与 APK 构建输入文件无关的变化不再触发 WARN（不阻断），提示重新构建。
     --json           输出结构化 JSON（便于 CI / 工作流解析）。
 
 退出码: 0 = 无 FAIL（允许 WARN）；1 = 存在 FAIL；2 = 参数/路径错误。
@@ -52,7 +56,7 @@ from dataclasses import dataclass, asdict, field
 from pathlib import Path
 from typing import Any, Optional
 
-CHECKER_VERSION = "1.2.2"
+CHECKER_VERSION = "1.2.3"
 RULES_FILENAME = "vibelab_rules.json"
 
 ALIGN_16K = 0x4000
@@ -106,7 +110,7 @@ TITLES: dict[str, str] = {
     "apk_size": "APK 体积",
     "apk_zipalign": "APK zipalign -P 16 校验",
     "apk_native_align": "APK 原生库 16KB ELF 对齐",
-    "apk_stale": "APK 构建时效（APK 是否旧于源码/HEAD）",
+    "apk_stale": "APK 构建时效（APK 是否旧于构建输入文件）",
 }
 
 
@@ -733,6 +737,14 @@ def auto_detect_apk(repo: Path, manifest_data: Any) -> Optional[Path]:
 #   提交（git log/ls-files 追加 ':(exclude)<spec>'）。
 #   因此 docs-only 提交、只改测试的提交、git rebase 改写 HEAD 提交时间等不触及
 #   构建输入的变化都不会再造成误报；也不再使用 plain HEAD 提交时间。
+#   1.2.3 起判定口径进一步收窄为「只看文件 mtime」：WARN 当且仅当最新构建输入
+#   文件 mtime 比 APK mtime 新超过 STALENESS_MTIME_TOLERANCE_SECONDS（2 秒）。
+#   最新触及构建输入的提交时间仍由 git log 收集并写进消息，但仅作信息展示、
+#   明确标注不参与判定——正常工作流是「先构建 APK、再提交」，提交时间必然晚于
+#   APK，而提交时刻不说明构建后工作区文件是否变化；git checkout/pull/rebase
+#   等改变文件内容的操作会更新文件 mtime，文件口径已经覆盖。spatialfiles-xr
+#   提交 5564cc5 即旧提交时间口径的误报：APK 08:10:07、最新输入文件
+#   08:09:10（APK 更新），提交 08:11:23 却触发 WARN。
 # ---------------------------------------------------------------------------
 
 # 构建输入路径规格（相对 Gradle 根；文件/目录均可，目录递归；支持根目录单层
@@ -768,15 +780,21 @@ STALENESS_TEST_EXCLUDE_PATHS: tuple[str, ...] = (
 STALENESS_REBUILD_COMMAND = "./gradlew assembleRelease"
 STALENESS_APK_OUTPUT_REL = "app/build/outputs/apk/release/app-release-unsigned.apk"
 
+# 1.2.3 起 apk_stale 只按文件 mtime 判定；该容差（秒）吸收文件系统时间戳粒度与
+# 拷贝/落盘误差：最新构建输入文件 mtime 仅比 APK 新不超过此值时视为同步。
+STALENESS_MTIME_TOLERANCE_SECONDS = 2.0
+
 
 @dataclass(frozen=True)
 class BuildInputFreshness:
-    """APK 时效比较的两类构建输入时间信号。
+    """APK 时效比较收集的构建输入时间信号。
 
     file_ts/file_label：最新构建输入文件的 mtime（git 仓取 ``git ls-files``
     受跟踪文件；非 git 仓或 git 口径无文件时回退文件系统遍历）及其相对路径。
+    1.2.3 起 apk_stale 的 WARN/PASS 判定只使用该信号（含 2 秒容差）。
     commit_ts/commit_label：最新触及构建输入路径的提交 committer 时间
-    （``git log -1 --format=%ct -- <paths>``）与 ``短SHA 主题`` 说明。
+    （``git log -1 --format=%ct -- <paths>``）与 ``短SHA 主题`` 说明；
+    仅用于消息中的信息展示，不参与时效判定（先构建后提交时提交必然更晚）。
     """
 
     file_ts: Optional[float] = None
@@ -1009,15 +1027,29 @@ def format_local_time(ts: float) -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
 
 
-def check_apk_staleness(rep: Report) -> None:
-    """APK 与构建输入（文件 mtime + 触及输入的提交时间）的时效比较。
+def _staleness_mtime_tolerance(cfg: dict[str, Any]) -> float:
+    """从规则配置读取 mtime 容差（秒）；非法/缺省回退内建 2 秒，且不为负。"""
+    raw = cfg.get("mtime_tolerance_seconds", STALENESS_MTIME_TOLERANCE_SECONDS)
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return STALENESS_MTIME_TOLERANCE_SECONDS
 
-    APK 更旧给 WARN（不影响退出码）。比较范围仅限 Gradle 构建输入，
-    docs/store/tools/README/*.md、build/ 产物与 vibelab.yaml 清单不参与；
-    app/src/test、app/src/androidTest、app/src/testDebug*、app/src/testRelease*
-    测试源集与 Roborazzi/截图测试产物同样排除（它们不进入 APK，只改测试不应
-    判 stale）；也不使用 plain HEAD 提交时间，避免文档提交、只改测试的提交与
-    rebase 改写时间造成误报。
+
+def check_apk_staleness(rep: Report) -> None:
+    """APK 与构建输入文件 mtime 的时效比较（1.2.3 起只看文件时间）。
+
+    WARN 当且仅当最新构建输入文件（路径范围与测试源排除同
+    ``collect_build_input_freshness``）的 mtime 比 APK mtime 新超过
+    ``mtime_tolerance_seconds``（默认 2 秒，吸收文件系统时间戳粒度）。
+    最新触及构建输入的提交时间仍收集并展示在消息中，但明确标注仅信息、不参与
+    判定：正常工作流是「先构建 APK、再提交」，提交时间必然晚于 APK，而提交
+    时刻不说明构建后工作区文件是否变化；``git checkout/pull/rebase`` 等改变
+    文件内容的操作会更新文件 mtime，文件口径已经覆盖。
+    比较范围仅限 Gradle 构建输入，docs/store/tools/README/*.md、build/ 产物与
+    vibelab.yaml 清单不参与；app/src/test、app/src/androidTest、
+    app/src/testDebug*、app/src/testRelease* 测试源集与 Roborazzi/截图测试
+    产物同样排除（它们不进入 APK，只改测试不应判 stale）。
     """
     apk = rep.apk
     assert apk is not None and apk.is_file()
@@ -1034,78 +1066,84 @@ def check_apk_staleness(rep: Report) -> None:
     )
     rebuild_cmd = str(cfg.get("rebuild_command") or STALENESS_REBUILD_COMMAND)
     apk_output_rel = str(cfg.get("apk_output_rel") or STALENESS_APK_OUTPUT_REL)
+    tolerance = _staleness_mtime_tolerance(cfg)
 
     apk_mtime = apk.stat().st_mtime
     fresh = collect_build_input_freshness(rep.repo, source_paths, exclude_paths)
-    if fresh.file_ts is None and fresh.commit_ts is None:
-        # 没有任何可比较的构建输入（极端极简夹具）：不额外制造结论。
+    if fresh.file_ts is None:
+        # 没有任何可比较的构建输入文件（极端极简夹具）：不额外制造结论。
         return
 
     apk_local = format_local_time(apk_mtime)
     file_source_desc = "git 跟踪文件 mtime" if fresh.file_source == "git ls-files" else "文件系统遍历 mtime"
 
-    # 消息中必须点名最新的构建输入文件及其时间；极端情况下只有提交信号时
-    # 退化为点名最新触及构建输入的提交。
-    if fresh.file_ts is not None:
-        file_line = (
-            f"  最新构建输入文件：{fresh.file_label}，"
-            f"修改时间 {format_local_time(fresh.file_ts)}（本地时间，{file_source_desc}）"
-        )
-    else:
-        file_line = ""
+    # 消息中必须点名最新的构建输入文件及其时间——这是唯一的判定信号。
+    file_line = (
+        f"  最新构建输入文件：{fresh.file_label}，"
+        f"修改时间 {format_local_time(fresh.file_ts)}（本地时间，{file_source_desc}）"
+    )
+    # 提交信号仅作信息展示：「先构建后提交」是正常流程，提交时间晚于 APK 不代表
+    # APK 构建后源码又变过；措辞必须明确它不参与 WARN/PASS 判定。
     commit_line = ""
     if fresh.commit_ts is not None:
         commit_desc = f"，{fresh.commit_label}" if fresh.commit_label else ""
         commit_line = (
-            f"  最新构建输入提交：{format_local_time(fresh.commit_ts)}"
-            f"（本地时间{commit_desc}；仅统计触及构建输入路径的提交，非 HEAD）"
+            f"  最新构建输入提交（仅信息展示，不参与时效判定）："
+            f"{format_local_time(fresh.commit_ts)}（本地时间{commit_desc}；"
+            f"仅统计触及构建输入路径的提交，非 HEAD）"
         )
 
-    stale_by_file = fresh.file_ts is not None and apk_mtime < fresh.file_ts
-    stale_by_commit = fresh.commit_ts is not None and apk_mtime < fresh.commit_ts
-    if stale_by_file or stale_by_commit:
-        trigger = []
-        if stale_by_file:
-            trigger.append("最新构建输入文件的修改时间")
-        if stale_by_commit:
-            trigger.append("最新触及构建输入的提交时间")
+    scope_desc = (
+        f"比较范围仅 app/ 模块主源码与构建脚本、根 *.gradle(.kts)、"
+        f"settings.gradle(.kts)、gradle.properties 与 gradle/（wrapper/版本目录），"
+        f"app/src/test、app/src/androidTest、app/src/testDebug*、app/src/testRelease* "
+        f"测试源集与 Roborazzi/截图产物不参与，"
+        f"docs/、store/、tools/、README、*.md、build/ 产物及 vibelab.yaml 清单不参与。"
+    )
+
+    stale_by_file = fresh.file_ts - apk_mtime > tolerance
+    if stale_by_file:
         rep.add(
             "apk_stale", "WARN",
-            f"pinned APK 早于最新构建输入，对齐/ABI/体积/badging 等 APK 检查可能基于旧构建：\n"
+            f"pinned APK 早于最新构建输入文件的修改时间（晚于 APK 超过 {tolerance:g} 秒容差），"
+            f"对齐/ABI/体积/badging 等 APK 检查可能基于旧构建：\n"
             f"  APK 时间：{apk_local}（本地时间）\n"
-            + (file_line + "\n" if file_line else "")
+            f"{file_line}\n"
             + (commit_line + "\n" if commit_line else "")
-            + f"{'、'.join(trigger)}晚于该 APK，说明 APK 构建后构建输入又有变更；"
-            f"比较范围仅 app/ 模块主源码与构建脚本、根 *.gradle(.kts)、"
-            f"settings.gradle(.kts)、gradle.properties 与 gradle/（wrapper/版本目录），"
-            f"app/src/test、app/src/androidTest、app/src/testDebug*、app/src/testRelease* "
-            f"测试源集与 Roborazzi/截图产物不参与，"
-            f"docs/、store/、tools/、README、*.md、build/ 产物及 vibelab.yaml 清单不参与。"
+            + f"最新构建输入文件的修改时间晚于该 APK，说明 APK 构建后构建输入文件又有变更；"
+            f"最新提交时间仅作信息展示、不用于判定（「先构建 APK 再提交」的正常流程下"
+            f"提交时间通常更晚，与构建后文件是否变化无关）。"
+            f"{scope_desc}"
             f"请重新构建后再提交，不要把旧 APK 的检查结果当作当前源码结论。",
             f"在 Gradle 工程根执行模板文档的 release 构建命令 `{rebuild_cmd}`"
             f"（产物 {apk_output_rel}），构建完成后重跑 "
             f"`python3 -I tools/vibelab_check.py`。",
         )
     else:
-        detail_parts: list[str] = []
-        if fresh.file_ts is not None:
-            detail_parts.append(
-                f"最新构建输入文件 {fresh.file_label} 的修改时间 "
-                f"{format_local_time(fresh.file_ts)}（本地时间，{file_source_desc}）"
+        # 文件仅在容差内略新于 APK（时间戳粒度/落盘误差）时点明容差吸收；
+        # APK 本身更新时无需解释容差。
+        file_lead = fresh.file_ts - apk_mtime
+        if file_lead > 0:
+            tol_note = (
+                f"（最新构建输入文件仅新 {file_lead:.1f} 秒，"
+                f"在 {tolerance:g} 秒时间戳容差内，视为同步）"
             )
-        if fresh.commit_ts is not None:
-            commit_detail = (
-                f"最新触及构建输入的提交时间 {format_local_time(fresh.commit_ts)}（本地时间"
-            )
-            if fresh.commit_label:
-                commit_detail += f"，{fresh.commit_label}"
-            commit_detail += "）"
-            detail_parts.append(commit_detail)
-        rep.add(
-            "apk_stale", "PASS",
-            f"APK 时间 {apk_local}（本地）不早于{'与'.join(detail_parts)}，"
-            f"APK 与当前构建输入同步（仅比较构建输入，不含文档提交与 HEAD 重写时间）。",
+        else:
+            tol_note = ""
+        pass_message = (
+            f"APK 时间 {apk_local}（本地）不早于最新构建输入文件 {fresh.file_label} "
+            f"的修改时间 {format_local_time(fresh.file_ts)}（本地时间，{file_source_desc}）"
+            f"{tol_note}，APK 与当前构建输入同步（判定只依据构建输入文件 mtime）。"
         )
+        if fresh.commit_ts is not None:
+            label_part = f"，{fresh.commit_label}" if fresh.commit_label else ""
+            pass_message += (
+                f"最新构建输入提交（仅信息展示，不参与时效判定）为 "
+                f"{format_local_time(fresh.commit_ts)}（本地时间{label_part}）；"
+                f"提交时间只反映提交时刻，无论早于还是晚于 APK 都不影响时效判定"
+                f"（「先构建 APK 再提交」的正常流程下它晚于 APK 也属正常）。"
+            )
+        rep.add("apk_stale", "PASS", pass_message)
 
 
 # ---------------------------------------------------------------------------

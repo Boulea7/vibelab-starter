@@ -179,13 +179,26 @@
   },
   "apk_staleness": {
     "check_id": "apk_stale",
+    "checker_version": "1.2.3",
     "status_when_stale": "WARN",
     "blocks_exit_code": false,
+    "verdict_basis": "newest_mtime_of_tracked_build_input_files_only",
+    "mtime_tolerance_seconds": 2,
+    "warn_condition": "newest_build_input_file_mtime - apk_mtime > mtime_tolerance_seconds",
+    "tolerance_rationale": "absorb filesystem timestamp granularity and copy/flush rounding; a newest input file at most 2 seconds newer than the APK is treated as in sync",
     "compare_apk_mtime_against": [
-      "newest_mtime_of_tracked_build_input_files_via_git_ls_files",
-      "newest_commit_touching_build_inputs_via_git_log_minus1_format_ct_with_pathspec"
+      "newest_mtime_of_tracked_build_input_files_via_git_ls_files"
     ],
+    "commit_time_signal": {
+      "source": "newest_commit_touching_build_inputs_via_git_log_minus1_format_ct_with_pathspec",
+      "used_for_verdict": false,
+      "displayed_in_message": true,
+      "label_in_message": "最新构建输入提交（仅信息展示，不参与时效判定）",
+      "rationale": "the normal workflow is build the APK first and commit afterwards; the touching commit time is then always newer than the APK but says nothing about post-build working-tree file changes; git checkout/pull/rebase that change file contents update file mtimes and are already caught by the mtime criterion"
+    },
     "plain_head_commit_time_used": false,
+    "build_then_commit_workflow": "build APK -> commit sources is the expected order and must PASS when build-input file mtimes are older than the APK even if the touching commit time is newer",
+    "scope_false_positive_fixed_in_1_2_3": "spatialfiles-xr commit 5564cc5 (2026-12-04 08:11:23): APK mtime 08:10:07, newest build-input file mtime 08:09:10 (APK current), commit time 08:11:23 triggered the old commit-time WARN",
     "build_input_scope": "app module main sources and build scripts; root *.gradle.kts/*.gradle; settings.gradle.kts/settings.gradle; gradle.properties; gradle/ (wrapper and version catalog)",
     "excluded_paths": ["docs/", "store/", "tools/", "README", "*.md", "build/ output directories", "vibelab.yaml (submission manifest consumed by the PICO CLI/checker, not read by Gradle)"],
     "test_source_exclusion": {
@@ -204,7 +217,7 @@
         "app/screenshots"
       ],
       "git_pathspec_form": "git ls-files/log -- <source_paths> ':(exclude)<pathspec>' for each entry",
-      "applies_to": ["newest tracked input file mtime", "newest commit touching build inputs"]
+      "applies_to": ["newest tracked input file mtime", "newest commit touching build inputs (commit signal is informational only since 1.2.3)"]
     },
     "source_paths": [
       "app",
@@ -229,11 +242,18 @@
     ],
     "non_git_fallback": "filesystem_walk_of_build_input_paths_skipping_build_dirs_and_test_excludes",
     "warn_message_names_newest_build_input_file_and_time": true,
+    "message_shows_newest_touching_commit_as_information_only": true,
     "skip_when_apk_missing": true,
     "rebuild_command": "./gradlew assembleRelease",
     "apk_output_rel": "app/build/outputs/apk/release/app-release-unsigned.apk",
     "introduced_in_checker_version": "1.2.0",
-    "semantics_changed_in_checker_version": "1.2.2"
+    "semantics_changed_in_checker_version": "1.2.3",
+    "semantics_history": {
+      "1.2.0": "introduced APK staleness check",
+      "1.2.1": "build-input path scope only (app module, root gradle scripts, settings, gradle.properties, gradle/) instead of plain HEAD",
+      "1.2.2": "exclude test source sets and Roborazzi/screenshot artifacts from file mtime and commit pathspec signals",
+      "1.2.3": "WARN only when newest build-input file mtime is newer than APK mtime beyond a 2-second tolerance; newest commit touching build inputs is kept in the message as information-only and never drives the verdict"
+    }
   },
   "manifest": {
     "filename": "vibelab.yaml",
