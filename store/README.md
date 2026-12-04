@@ -170,10 +170,18 @@ Store-image QA safeguards built into the pipeline (each covered by
   the WCAG contrast formula; if the fill is below 4.5:1 it is automatically
   darkened toward black until the white text clears 4.5:1, and the measured
   ratio (before/after when adjusted) is printed as `[contrast] ...`.
-- **CJK-aware wrapping:** `wrap_text()` keeps ASCII/Latin words intact, prefers
+- **CJK-aware wrapping:** the Pillow-free core `tools/cjk_wrap.py`
+  (`wrap_text()`, re-exported by `tools/make_poster.py` as `mp.wrap_text` and
+  adapted to fonts via `wrap_cjk()`) keeps ASCII/Latin words intact, prefers
   breaks after Chinese punctuation, spaces and the interpunct `·`, protects a
   small lexicon of common two-character words (高频、自动、独立、协同 …) from
-  being split, and otherwise prefers even two-Han-character boundaries.
+  being split, and otherwise prefers even two-Han-character boundaries. It also
+  applies 避头尾 (kinsoku): closing punctuation (`，。、；：？！）】」』》〉…—%`
+  and `, . ; : ? ! ) ] }`) is never left at a line head (the mark is squeezed
+  onto the previous line), and opening brackets (`（【「『《〈` and `( [ {`)
+  are never left at a line tail (the bracket moves to the next line). Covered
+  by `tools/test_cjk_wrap.py` (runs under `python3 -I` without Pillow) and
+  `tools/test_make_poster.py`.
 - **No-crop frames:** screenshots are scaled by full aspect ratio
   (`contain_fit`) into an aspect-matched frame; the frame edge is a
   semi-transparent white glass highlight plus soft blurred shadows (no dark/grey

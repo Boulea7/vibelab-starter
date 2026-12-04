@@ -186,8 +186,26 @@
       "newest_commit_touching_build_inputs_via_git_log_minus1_format_ct_with_pathspec"
     ],
     "plain_head_commit_time_used": false,
-    "build_input_scope": "app module directory; root *.gradle.kts/*.gradle; settings.gradle.kts/settings.gradle; gradle.properties; gradle/ (wrapper and version catalog)",
+    "build_input_scope": "app module main sources and build scripts; root *.gradle.kts/*.gradle; settings.gradle.kts/settings.gradle; gradle.properties; gradle/ (wrapper and version catalog)",
     "excluded_paths": ["docs/", "store/", "tools/", "README", "*.md", "build/ output directories", "vibelab.yaml (submission manifest consumed by the PICO CLI/checker, not read by Gradle)"],
+    "test_source_exclusion": {
+      "since_checker_version": "1.2.2",
+      "rationale": "assembleRelease does not compile or package unit/instrumentation/variant test sources or Roborazzi screenshot artifacts; a test-only change leaves the APK up to date and must not WARN",
+      "pathspecs": [
+        "app/src/test",
+        "app/src/androidTest",
+        "app/src/testDebug*",
+        "app/src/testRelease*",
+        "app/src/test/roborazzi",
+        "app/src/androidTest/roborazzi",
+        "app/src/test/screenshots",
+        "app/src/androidTest/screenshots",
+        "app/roborazzi",
+        "app/screenshots"
+      ],
+      "git_pathspec_form": "git ls-files/log -- <source_paths> ':(exclude)<pathspec>' for each entry",
+      "applies_to": ["newest tracked input file mtime", "newest commit touching build inputs"]
+    },
     "source_paths": [
       "app",
       "*.gradle.kts",
@@ -197,13 +215,25 @@
       "gradle.properties",
       "gradle"
     ],
-    "non_git_fallback": "filesystem_walk_of_build_input_paths_skipping_build_dirs",
+    "test_exclude_paths": [
+      "app/src/test",
+      "app/src/androidTest",
+      "app/src/testDebug*",
+      "app/src/testRelease*",
+      "app/src/test/roborazzi",
+      "app/src/androidTest/roborazzi",
+      "app/src/test/screenshots",
+      "app/src/androidTest/screenshots",
+      "app/roborazzi",
+      "app/screenshots"
+    ],
+    "non_git_fallback": "filesystem_walk_of_build_input_paths_skipping_build_dirs_and_test_excludes",
     "warn_message_names_newest_build_input_file_and_time": true,
     "skip_when_apk_missing": true,
     "rebuild_command": "./gradlew assembleRelease",
     "apk_output_rel": "app/build/outputs/apk/release/app-release-unsigned.apk",
     "introduced_in_checker_version": "1.2.0",
-    "semantics_changed_in_checker_version": "1.2.1"
+    "semantics_changed_in_checker_version": "1.2.2"
   },
   "manifest": {
     "filename": "vibelab.yaml",

@@ -18,9 +18,12 @@ vibelab_check.py — PICO Vibe Lab 提交前自检器（仅使用 Python 标准�
                      release/app-release.apk, debug/app-debug.apk}；
                      找到即执行 APK 三项检查，找不到则只跑仓库/清单/物料静态检查。
                      APK 存在时还会执行 apk_stale 时效检查：仅比较 Gradle 构建输入
-                     （app/ 模块、根 *.gradle(.kts)、settings.gradle(.kts)、
-                     gradle.properties、gradle/）的最新受跟踪文件 mtime 与最新触及
-                     这些路径的提交时间；文档提交、rebase 改写 HEAD 时间等与构建
+                     （app/ 模块的主源码与构建脚本、根 *.gradle(.kts)、
+                     settings.gradle(.kts)、gradle.properties、gradle/）的最新受跟踪
+                     文件 mtime 与最新触及这些路径的提交时间；app/src/test、
+                     app/src/androidTest、app/src/testDebug*、app/src/testRelease*
+                     测试源集与 Roborazzi/截图测试产物不参与（它们不进入 APK）。
+                     文档提交、只改测试的提交、rebase 改写 HEAD 时间等与 APK 构建
                      输入无关的变化不再触发 WARN（不阻断），提示重新构建。
     --json           输出结构化 JSON（便于 CI / 工作流解析）。
 
@@ -35,6 +38,7 @@ vibelab_check.py — PICO Vibe Lab 提交前自检器（仅使用 Python 标准�
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
 import os
 import re
@@ -48,7 +52,7 @@ from dataclasses import dataclass, asdict, field
 from pathlib import Path
 from typing import Any, Optional
 
-CHECKER_VERSION = "1.2.1"
+CHECKER_VERSION = "1.2.2"
 RULES_FILENAME = "vibelab_rules.json"
 
 ALIGN_16K = 0x4000
@@ -710,8 +714,8 @@ def auto_detect_apk(repo: Path, manifest_data: Any) -> Optional[Path]:
 #   背景：检查器只校验 vibelab.yaml  pinned 的 APK，不会构建它。若构建输入在
 #   APK 构建之后又改过，对齐/ABI/badging 等结论针对的是旧产物，可能让作者提交
 #   过时结果。这里只比较真正参与 Gradle 构建的输入：
-#     - app/  Android application 模块目录（源码、资源、模块 build 脚本等；
-#             build/ 产物目录不被 git 跟踪，文件系统遍历时也跳过）；
+#     - app/  Android application 模块目录的主源码与模块 build 脚本等；
+#             build/ 产物目录不被 git 跟踪，文件系统遍历时也跳过；
 #     - 根目录 *.gradle.kts / *.gradle（根构建脚本，通常是 build.gradle.*）；
 #     - settings.gradle.kts / settings.gradle；
 #     - gradle.properties；
@@ -719,8 +723,16 @@ def auto_detect_apk(repo: Path, manifest_data: Any) -> Optional[Path]:
 #   明确排除：docs/、store/、tools/、README、*.md 等文档与物料，build/ 输出，
 #   以及 vibelab.yaml —— 它是 Vibe Lab 提交清单（PICO 发布 CLI 与本检查器
 #   消费），没有任何 Gradle 脚本读取它，不是 APK 构建输入。
-#   因此 docs-only 提交、git rebase 改写 HEAD 提交时间等不触及构建输入的变化
-#   不会再造成误报；也不再使用 plain HEAD 提交时间。
+#   1.2.2 起进一步排除测试源集与截图测试产物：app/src/test/（JVM 单测与
+#   Robolectric/Roborazzi 截图测试）、app/src/androidTest/（仪器测试）、
+#   app/src/testDebug*/ 与 app/src/testRelease*/（变体测试源集），以及
+#   Roborazzi/截图产物目录（app/src/test/roborazzi、app/roborazzi、
+#   app/screenshots 等；app/build 下的产物本就由 SKIP_DIRS 跳过）。Gradle 的
+#   assembleRelease 不编译/打包这些路径，只改测试文件时 APK 保持最新，检查器
+#   不应 WARN；「最近触及构建输入的提交」同样用 git pathspec 排除只改测试的
+#   提交（git log/ls-files 追加 ':(exclude)<spec>'）。
+#   因此 docs-only 提交、只改测试的提交、git rebase 改写 HEAD 提交时间等不触及
+#   构建输入的变化都不会再造成误报；也不再使用 plain HEAD 提交时间。
 # ---------------------------------------------------------------------------
 
 # 构建输入路径规格（相对 Gradle 根；文件/目录均可，目录递归；支持根目录单层
@@ -733,6 +745,23 @@ STALENESS_BUILD_INPUT_PATHS: tuple[str, ...] = (
     "settings.gradle",
     "gradle.properties",
     "gradle",
+)
+
+# 不参与 APK 时效比较的测试/截图路径规格（相对 repo 根；支持 fnmatch 通配，
+# 如 "app/src/testDebug*"）。这些路径不进入 release APK：单元测试、仪器测试、
+# 变体测试源集与 Roborazzi/截图测试产物。git 口径转成 ':(exclude)<spec>'
+# pathspec；文件系统口径用 _is_excluded_build_input 过滤/剪枝。
+STALENESS_TEST_EXCLUDE_PATHS: tuple[str, ...] = (
+    "app/src/test",
+    "app/src/androidTest",
+    "app/src/testDebug*",
+    "app/src/testRelease*",
+    "app/src/test/roborazzi",
+    "app/src/androidTest/roborazzi",
+    "app/src/test/screenshots",
+    "app/src/androidTest/screenshots",
+    "app/roborazzi",
+    "app/screenshots",
 )
 
 # 模板 README / SKILL 文档记载的 release 构建命令（默认无签名 -> unsigned APK）。
@@ -792,10 +821,45 @@ def _expand_input_paths(repo: Path, source_paths: tuple[str, ...]) -> list[str]:
     return expanded
 
 
-def _newest_fs_input_file(repo: Path, paths: list[str]) -> tuple[Optional[float], str]:
+def _git_exclude_pathspecs(exclude_paths: tuple[str, ...] | list[str]) -> list[str]:
+    """把排除规格转成 git pathspec 魔法参数 ``':(exclude)<spec>'``。
+
+    含 ``*?[`` 的规格按 git 默认 pathspec glob 匹配（``*`` 可跨 ``/``），
+    与文件系统口径的 fnmatch 过滤保持一致。
+    """
+    return [f":(exclude){spec}" for spec in exclude_paths]
+
+
+def _is_excluded_build_input(rel_posix: str, exclude_paths: tuple[str, ...] | list[str]) -> bool:
+    """文件系统口径：相对 repo 根的 POSIX 路径是否命中测试/截图排除规格。
+
+    字面规格匹配路径本身或其目录前缀（``app/src/test`` 命中
+    ``app/src/test/kotlin/Foo.kt``）；含通配符的规格用 fnmatch 匹配路径本身
+    及其任意前缀（``app/src/testDebug*`` 命中 ``app/src/testDebug/x.kt``）。
+    """
+    for spec in exclude_paths:
+        if any(ch in spec for ch in "*?["):
+            if fnmatch.fnmatch(rel_posix, spec):
+                return True
+            prefix = rel_posix
+            while "/" in prefix:
+                prefix = prefix.rsplit("/", 1)[0]
+                if fnmatch.fnmatch(prefix, spec):
+                    return True
+        elif rel_posix == spec or rel_posix.startswith(spec + "/"):
+            return True
+    return False
+
+
+def _newest_fs_input_file(
+    repo: Path,
+    paths: list[str],
+    exclude_paths: tuple[str, ...] | list[str] = (),
+) -> tuple[Optional[float], str]:
     """文件系统口径：给定路径（文件或目录递归）下最新文件的 mtime 与相对路径。
 
-    目录遍历时跳过 SKIP_DIRS（含 build/、.gradle/ 等产物/缓存目录）。
+    目录遍历时跳过 SKIP_DIRS（含 build/、.gradle/ 等产物/缓存目录），并剪枝/
+    过滤测试源集与截图产物排除规格。
     """
     newest: Optional[float] = None
     newest_label = ""
@@ -806,9 +870,24 @@ def _newest_fs_input_file(repo: Path, paths: list[str]) -> tuple[Optional[float]
             files = [target]
         elif target.is_dir():
             for dirpath, dirnames, filenames in os.walk(target):
-                dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+                kept_dirs: list[str] = []
+                for d in dirnames:
+                    if d in SKIP_DIRS:
+                        continue
+                    dir_rel = str((Path(dirpath) / d).relative_to(repo)).replace(os.sep, "/")
+                    if _is_excluded_build_input(dir_rel, exclude_paths):
+                        continue
+                    kept_dirs.append(d)
+                dirnames[:] = kept_dirs
                 for name in filenames:
-                    files.append(Path(dirpath) / name)
+                    fp = Path(dirpath) / name
+                    try:
+                        rel_file = fp.relative_to(repo).as_posix()
+                    except ValueError:
+                        rel_file = str(fp)
+                    if _is_excluded_build_input(rel_file, exclude_paths):
+                        continue
+                    files.append(fp)
         for fp in files:
             try:
                 mt = fp.stat().st_mtime
@@ -823,9 +902,13 @@ def _newest_fs_input_file(repo: Path, paths: list[str]) -> tuple[Optional[float]
     return newest, newest_label
 
 
-def _newest_tracked_input_file(repo: Path, paths: list[str]) -> tuple[Optional[float], str]:
-    """git 口径：``git ls-files -z -- <paths>`` 受跟踪构建输入中最新文件 mtime。"""
-    proc = _git_run(repo, ["ls-files", "-z", "--", *paths])
+def _newest_tracked_input_file(
+    repo: Path,
+    paths: list[str],
+    exclude_paths: tuple[str, ...] | list[str] = (),
+) -> tuple[Optional[float], str]:
+    """git 口径：``git ls-files -z -- <paths> [:(exclude)...]`` 受跟踪构建输入中最新文件 mtime。"""
+    proc = _git_run(repo, ["ls-files", "-z", "--", *paths, *_git_exclude_pathspecs(exclude_paths)])
     if proc is None or proc.returncode != 0:
         return None, ""
     newest_ts: Optional[float] = None
@@ -834,6 +917,8 @@ def _newest_tracked_input_file(repo: Path, paths: list[str]) -> tuple[Optional[f
         if not raw:
             continue
         rel = raw.decode("utf-8", errors="replace")
+        if _is_excluded_build_input(rel, exclude_paths):
+            continue
         try:
             mt = (repo / rel).stat().st_mtime
         except OSError:
@@ -843,14 +928,23 @@ def _newest_tracked_input_file(repo: Path, paths: list[str]) -> tuple[Optional[f
     return newest_ts, newest_label
 
 
-def _newest_input_commit(repo: Path, paths: list[str]) -> tuple[Optional[float], str]:
-    """最新触及构建输入路径的提交时间：``git log -1 --format=%ct -- <paths>``。
+def _newest_input_commit(
+    repo: Path,
+    paths: list[str],
+    exclude_paths: tuple[str, ...] | list[str] = (),
+) -> tuple[Optional[float], str]:
+    """最新触及构建输入路径的提交时间：``git log -1 --format=%ct -- <paths> [:(exclude)...]``。
 
-    刻意不使用 plain ``git log -1`` 的 HEAD 时间：docs-only 提交或 rebase
-    改写的 HEAD committer 时间与 APK 构建无关。返回 (committer epoch 秒,
+    刻意不使用 plain ``git log -1`` 的 HEAD 时间：docs-only 提交、只改测试的
+    提交或 rebase 改写的 HEAD committer 时间与 APK 构建无关。排除 pathspec 让
+    只触及测试源集/截图产物的提交不参与。返回 (committer epoch 秒,
     "短SHA 主题")；没有任何提交触及这些路径时返回 (None, "")。
     """
-    proc = _git_run(repo, ["log", "-1", "--format=%ct%x09%h%x09%s", "--", *paths])
+    proc = _git_run(
+        repo,
+        ["log", "-1", "--format=%ct%x09%h%x09%s", "--", *paths,
+         *_git_exclude_pathspecs(exclude_paths)],
+    )
     if proc is None or proc.returncode != 0:
         return None, ""
     line = proc.stdout.decode("utf-8", errors="replace").strip()
@@ -870,37 +964,42 @@ def _newest_input_commit(repo: Path, paths: list[str]) -> tuple[Optional[float],
 def collect_build_input_freshness(
     repo: Path,
     source_paths: tuple[str, ...] = STALENESS_BUILD_INPUT_PATHS,
+    exclude_paths: tuple[str, ...] = STALENESS_TEST_EXCLUDE_PATHS,
 ) -> BuildInputFreshness:
     """收集 APK 时效比较所需的构建输入时间信号。
 
-    Git 仓：文件 mtime 取 ``git ls-files`` 限定构建输入路径的受跟踪文件；
-    提交时间取最新触及这些路径的提交（pathspec 限定，非 HEAD）。git 口径
-    拿不到任何受跟踪文件时（如刚 ``git init`` 尚无提交）回退文件系统遍历。
-    非 git 仓 / git 不可用：文件 mtime 走文件系统遍历（跳过 build/ 等目录），
-    无提交信号。所有输入都不存在时返回全空的 ``BuildInputFreshness``。
+    Git 仓：文件 mtime 取 ``git ls-files`` 限定构建输入路径（并排除测试源集/
+    截图产物 pathspec）的受跟踪文件；提交时间取最新触及这些路径的提交
+    （pathspec 限定，非 HEAD；只改测试的提交被排除）。git 口径拿不到任何受
+    跟踪文件时（如刚 ``git init`` 尚无提交）回退文件系统遍历。
+    非 git 仓 / git 不可用：文件 mtime 走文件系统遍历（跳过 build/ 等目录与
+    排除规格），无提交信号。所有输入都不存在时返回全空的
+    ``BuildInputFreshness``。
     """
     paths = _expand_input_paths(repo, source_paths)
     if not paths:
         return BuildInputFreshness()
 
-    ls_proc = _git_run(repo, ["ls-files", "-z", "--", *paths])
+    ls_proc = _git_run(
+        repo, ["ls-files", "-z", "--", *paths, *_git_exclude_pathspecs(exclude_paths)]
+    )
     if ls_proc is not None and ls_proc.returncode == 0:
-        file_ts, file_label = _newest_tracked_input_file(repo, paths)
-        commit_ts, commit_label = _newest_input_commit(repo, paths)
+        file_ts, file_label = _newest_tracked_input_file(repo, paths, exclude_paths)
+        commit_ts, commit_label = _newest_input_commit(repo, paths, exclude_paths)
         if file_ts is not None:
             return BuildInputFreshness(
                 file_ts=file_ts, file_label=file_label, file_source="git ls-files",
                 commit_ts=commit_ts, commit_label=commit_label,
             )
         # git 仓但这些路径下没有受跟踪文件（刚 init / 全未跟踪）：回退 FS。
-        fs_ts, fs_label = _newest_fs_input_file(repo, paths)
+        fs_ts, fs_label = _newest_fs_input_file(repo, paths, exclude_paths)
         return BuildInputFreshness(
             file_ts=fs_ts, file_label=fs_label, file_source="filesystem walk",
             commit_ts=commit_ts, commit_label=commit_label,
         )
 
     # 非 git 仓或 git 不可用：仅文件系统口径。
-    fs_ts, fs_label = _newest_fs_input_file(repo, paths)
+    fs_ts, fs_label = _newest_fs_input_file(repo, paths, exclude_paths)
     return BuildInputFreshness(file_ts=fs_ts, file_label=fs_label,
                                file_source="filesystem walk")
 
@@ -914,8 +1013,11 @@ def check_apk_staleness(rep: Report) -> None:
     """APK 与构建输入（文件 mtime + 触及输入的提交时间）的时效比较。
 
     APK 更旧给 WARN（不影响退出码）。比较范围仅限 Gradle 构建输入，
-    docs/store/tools/README/*.md、build/ 产物与 vibelab.yaml 清单不参与，
-    也不使用 plain HEAD 提交时间，避免文档提交与 rebase 改写时间造成误报。
+    docs/store/tools/README/*.md、build/ 产物与 vibelab.yaml 清单不参与；
+    app/src/test、app/src/androidTest、app/src/testDebug*、app/src/testRelease*
+    测试源集与 Roborazzi/截图测试产物同样排除（它们不进入 APK，只改测试不应
+    判 stale）；也不使用 plain HEAD 提交时间，避免文档提交、只改测试的提交与
+    rebase 改写时间造成误报。
     """
     apk = rep.apk
     assert apk is not None and apk.is_file()
@@ -924,11 +1026,17 @@ def check_apk_staleness(rep: Report) -> None:
         cfg = {}
     raw_paths = cfg.get("source_paths")
     source_paths = tuple(raw_paths) if isinstance(raw_paths, list) and raw_paths else STALENESS_BUILD_INPUT_PATHS
+    raw_excludes = cfg.get("test_exclude_paths")
+    exclude_paths = (
+        tuple(str(p) for p in raw_excludes)
+        if isinstance(raw_excludes, list) and raw_excludes
+        else STALENESS_TEST_EXCLUDE_PATHS
+    )
     rebuild_cmd = str(cfg.get("rebuild_command") or STALENESS_REBUILD_COMMAND)
     apk_output_rel = str(cfg.get("apk_output_rel") or STALENESS_APK_OUTPUT_REL)
 
     apk_mtime = apk.stat().st_mtime
-    fresh = collect_build_input_freshness(rep.repo, source_paths)
+    fresh = collect_build_input_freshness(rep.repo, source_paths, exclude_paths)
     if fresh.file_ts is None and fresh.commit_ts is None:
         # 没有任何可比较的构建输入（极端极简夹具）：不额外制造结论。
         return
@@ -968,8 +1076,10 @@ def check_apk_staleness(rep: Report) -> None:
             + (file_line + "\n" if file_line else "")
             + (commit_line + "\n" if commit_line else "")
             + f"{'、'.join(trigger)}晚于该 APK，说明 APK 构建后构建输入又有变更；"
-            f"比较范围仅 app/ 模块、根 *.gradle(.kts)、settings.gradle(.kts)、"
-            f"gradle.properties 与 gradle/（wrapper/版本目录），"
+            f"比较范围仅 app/ 模块主源码与构建脚本、根 *.gradle(.kts)、"
+            f"settings.gradle(.kts)、gradle.properties 与 gradle/（wrapper/版本目录），"
+            f"app/src/test、app/src/androidTest、app/src/testDebug*、app/src/testRelease* "
+            f"测试源集与 Roborazzi/截图产物不参与，"
             f"docs/、store/、tools/、README、*.md、build/ 产物及 vibelab.yaml 清单不参与。"
             f"请重新构建后再提交，不要把旧 APK 的检查结果当作当前源码结论。",
             f"在 Gradle 工程根执行模板文档的 release 构建命令 `{rebuild_cmd}`"

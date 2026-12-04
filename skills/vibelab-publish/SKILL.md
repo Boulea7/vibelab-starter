@@ -61,14 +61,19 @@ python3 -I tools/vibelab_check.py <gradle-root> --apk <apk> --json
 
 - 裸命令的 APK 自动探测只认磁盘上真实存在的产物；未构建时安静跳过 APK 检查，
   并保留 `build.apk_path` 不存在的 WARN 提示先构建。`--apk` 始终优先。
-- APK 时效检查 `apk_stale`（WARN，不阻断；checker 1.2.1 起只比较构建输入）：
+- APK 时效检查 `apk_stale`（WARN，不阻断；checker 1.2.2 只比较构建输入，
+  1.2.1 引入该口径、1.2.2 排除测试源集）：
   仅当 APK mtime 旧于构建输入的最新受跟踪文件 mtime（git 仓 `git ls-files`
-  限定 `app/`、根 `*.gradle(.kts)`、`settings.gradle(.kts)`、`gradle.properties`、
-  `gradle/`；非 git 仓回退文件系统遍历）或最新触及这些路径的提交时间
-  （`git log -1 --format=%ct -- <构建输入路径>`）时 WARN，消息点名最新构建
-  输入文件与时间并给出 `./gradlew assembleRelease` 重建命令。不再使用 plain
-  HEAD 时间；`docs/`、`store/`、`tools/`、README、`*.md`、`build/` 产物与
-  `vibelab.yaml` 清单不参与，docs-only 提交或 rebase 改写提交时间不会误报。
+  限定 `app/` 主源码与构建脚本、根 `*.gradle(.kts)`、`settings.gradle(.kts)`、
+  `gradle.properties`、`gradle/`，并以 `:(exclude)` 排除 `app/src/test`、
+  `app/src/androidTest`、`app/src/testDebug*`、`app/src/testRelease*` 与
+  Roborazzi/截图产物；非 git 仓回退文件系统遍历并过滤同样规格）或最新触及
+  这些路径的提交时间（`git log -1 --format=%ct -- <构建输入路径> <exclude
+  pathspec>`，只改测试的提交不计）时 WARN，消息点名最新构建输入文件与时间并
+  给出 `./gradlew assembleRelease` 重建命令。不再使用 plain HEAD 时间；
+  测试源集、`docs/`、`store/`、`tools/`、README、`*.md`、`build/` 产物与
+  `vibelab.yaml` 清单不参与，docs-only 提交、只改测试的提交或 rebase 改写
+  提交时间不会误报（只改 `app/src/test/...` 时 Gradle 不重打包 APK）。
   看到该 WARN 必须先重新构建，再采信 zipalign/ELF/体积等 APK 结论。
   APK 不存在时不产生此消息。
 
@@ -77,9 +82,12 @@ python3 -I tools/vibelab_check.py <gradle-root> --apk <apk> --json
   CI 中应把 FAIL 作为阻断；WARN（占位符、网页/CLI 长度口径差异、参赛前缀等）
   要逐条人工确认。
 - 修改检查器后运行自测：`python3 -I tools/test_vibelab_check.py`
-  （47 个 unittest，夹具在临时目录生成，含 APK 自动探测、合成 ELF 对齐与
+  （51 个 unittest，夹具在临时目录生成，含 APK 自动探测、合成 ELF 对齐与
   APK 时效用例：新鲜 PASS、过期 WARN 点名文件、无 git 回退、docs-only 提交
-  PASS、app 源码/版本目录变更 WARN、rebase 式 HEAD 时间变新但输入未变 PASS；
+  PASS、app 源码/版本目录变更 WARN、rebase 式 HEAD 时间变新但输入未变 PASS、
+  只改 app/src/test（含 androidTest/testDebug/Roborazzi 产物）PASS 且最新
+  输入提交排除测试提交、改 app/src/main 仍 WARN；
+  断行核心另有 `python3 -I tools/test_cjk_wrap.py` 覆盖避头尾；
   也可 `python3 -I -m unittest discover -s tools -p 'test_*.py'`）。
 
 推荐循环：**构建 → 带 `--apk` 跑检查 → 按 FAIL 修复 → 重新构建 → 复跑直到

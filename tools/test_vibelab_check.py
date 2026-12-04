@@ -1056,6 +1056,181 @@ class ApkStalenessTests(unittest.TestCase):
             r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}",
         )
 
+    def test_test_exclude_specs_cover_test_sources_and_match(self) -> None:
+        # 1.2.2：任务要求的四类测试源集与 Roborazzi/截图产物都在排除规格内，
+        # git pathspec 与文件系统匹配器口径一致。
+        for spec in (
+            "app/src/test",
+            "app/src/androidTest",
+            "app/src/testDebug*",
+            "app/src/testRelease*",
+        ):
+            self.assertIn(spec, vc.STALENESS_TEST_EXCLUDE_PATHS)
+        git_specs = vc._git_exclude_pathspecs(vc.STALENESS_TEST_EXCLUDE_PATHS)
+        self.assertTrue(all(spec.startswith(":(exclude)") for spec in git_specs))
+        self.assertIn(":(exclude)app/src/test", git_specs)
+        excludes = vc.STALENESS_TEST_EXCLUDE_PATHS
+        self.assertTrue(vc._is_excluded_build_input(
+            "app/src/test/kotlin/com/example/StoreScreenScreenshotTest.kt", excludes))
+        self.assertTrue(vc._is_excluded_build_input(
+            "app/src/androidTest/kotlin/com/example/InstrumentedTest.kt", excludes))
+        self.assertTrue(vc._is_excluded_build_input(
+            "app/src/testDebug/kotlin/com/example/DebugVariantTest.kt", excludes))
+        self.assertTrue(vc._is_excluded_build_input(
+            "app/src/testRelease/kotlin/com/example/ReleaseVariantTest.kt", excludes))
+        self.assertTrue(vc._is_excluded_build_input(
+            "app/src/test/roborazzi/screenshot/StoreScreen.png", excludes))
+        self.assertTrue(vc._is_excluded_build_input("app/roborazzi/shot.png", excludes))
+        # 主源码与 build/ 产物不被测试排除规格误伤（build/ 另由 SKIP_DIRS 跳过）。
+        self.assertFalse(vc._is_excluded_build_input(
+            "app/src/main/kotlin/com/example/MainScreen.kt", excludes))
+        self.assertFalse(vc._is_excluded_build_input(
+            "app/build/outputs/apk/release/app-release-unsigned.apk", excludes))
+
+    def test_test_source_only_commit_after_apk_passes(self) -> None:
+        # 1.2.2 回归场景（spatialfiles-xr）：APK 构建之后只改
+        # app/src/test/.../StoreScreenScreenshotTest.kt，Gradle 认为 APK 已最新
+        # 不重打包；apk_stale 必须 PASS，最新输入文件/提交都不得点名测试路径。
+        now = time.time()
+        old_input = now - 100_000
+        apk_ts = now - 1_000
+        self._set_build_input_times(old_input)
+        os.utime(self.apk, (apk_ts, apk_ts))
+
+        test_file = (
+            self.root / "app" / "src" / "test" / "kotlin" / "com" / "example"
+            / "fixtureapp" / "screenshot" / "StoreScreenScreenshotTest.kt"
+        )
+        test_file.parent.mkdir(parents=True, exist_ok=True)
+        test_file.write_text(
+            "package com.example.fixtureapp.screenshot\n\n"
+            "class StoreScreenScreenshotTest\n", encoding="utf-8")
+        android_test = self.root / "app" / "src" / "androidTest" / "kotlin" / "ExampleInstrumentedTest.kt"
+        android_test.parent.mkdir(parents=True, exist_ok=True)
+        android_test.write_text("class ExampleInstrumentedTest\n", encoding="utf-8")
+        debug_test = self.root / "app" / "src" / "testDebug" / "kotlin" / "DebugVariantTest.kt"
+        debug_test.parent.mkdir(parents=True, exist_ok=True)
+        debug_test.write_text("class DebugVariantTest\n", encoding="utf-8")
+        roborazzi_png = self.root / "app" / "src" / "test" / "roborazzi" / "StoreScreen.png"
+        roborazzi_png.parent.mkdir(parents=True, exist_ok=True)
+        roborazzi_png.write_bytes(b"\x89PNG dummy roborazzi artifact")
+
+        self._git("init", "-q")
+        self._git_commit(
+            "initial fixture with build inputs and test sources",
+            "2020-01-01T00:00:00 +0800",
+        )
+        # 提交不重写工作区 mtime；把全部构建输入（含测试文件）与 APK 时间重新
+        # 固定为确定性顺序。
+        self._set_build_input_times(old_input)
+        os.utime(self.apk, (apk_ts, apk_ts))
+
+        # APK 之后只修改测试源码（复现 StoreScreenScreenshotTest.kt 的改动）。
+        test_file.write_text(
+            test_file.read_text(encoding="utf-8") + "\n// touch screenshot test only\n",
+            encoding="utf-8",
+        )
+        test_ts = time.time()
+        os.utime(test_file, (test_ts, test_ts))
+        self._git_commit("test(screenshot): update StoreScreenScreenshotTest")
+
+        fresh = vc.collect_build_input_freshness(self.root)
+        self.assertEqual(fresh.file_source, "git ls-files")
+        self.assertIsNotNone(fresh.file_ts)
+        self.assertLess(
+            fresh.file_ts, apk_ts,
+            msg=f"最新构建输入文件不应是测试文件：{fresh.file_label}",
+        )
+        self.assertFalse(fresh.file_label.startswith("app/src/test"), fresh.file_label)
+        self.assertNotIn("StoreScreenScreenshotTest", fresh.file_label)
+        self.assertIsNotNone(fresh.commit_ts)
+        self.assertLess(
+            fresh.commit_ts, apk_ts,
+            msg="只改测试的提交必须被 pathspec 排除，最新输入提交应仍是初始提交",
+        )
+        self.assertIn("initial fixture", fresh.commit_label)
+
+        rep = self._run_check()
+        findings = self._staleness(rep)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].status, "PASS", msg=findings[0].message)
+        self.assertIn("同步", findings[0].message)
+        self.assertNotIn("StoreScreenScreenshotTest", findings[0].message)
+        self.assertFalse(any(f.status == "WARN" for f in findings))
+
+    def test_main_source_commit_after_apk_still_warns(self) -> None:
+        # 对照用例：APK 之后改 app/src/main 主源码（真正的构建输入）-> WARN，
+        # 且消息点名该主源码文件。
+        now = time.time()
+        old_input = now - 100_000
+        apk_ts = now - 1_000
+        self._set_build_input_times(old_input)
+        os.utime(self.apk, (apk_ts, apk_ts))
+
+        self._git("init", "-q")
+        self._git_commit("initial fixture with build inputs", "2020-01-01T00:00:00 +0800")
+        self._set_build_input_times(old_input)
+        os.utime(self.apk, (apk_ts, apk_ts))
+
+        main_file = (
+            self.root / "app" / "src" / "main" / "kotlin" / "com" / "example"
+            / "fixtureapp" / "MainScreen.kt"
+        )
+        main_file.parent.mkdir(parents=True, exist_ok=True)
+        main_file.write_text(
+            "package com.example.fixtureapp\n\nclass MainScreen\n", encoding="utf-8")
+        main_ts = time.time()
+        os.utime(main_file, (main_ts, main_ts))
+        self._git_commit("feat(app): change main source after apk")
+
+        rep = self._run_check()
+        findings = self._staleness(rep)
+        self.assertEqual(len(findings), 1)
+        finding = findings[0]
+        self.assertEqual(finding.status, "WARN", msg=finding.message)
+        rel = main_file.relative_to(self.root).as_posix()
+        self.assertIn(rel, finding.message)
+        self.assertIn(vc.format_local_time(main_ts), finding.message)
+        self.assertIn("./gradlew assembleRelease", finding.hint)
+
+    def test_test_source_future_mtime_ignored_in_filesystem_fallback(self) -> None:
+        # 非 git 仓回退文件系统遍历时，测试源集/变体目录/Roborazzi 产物的未来
+        # mtime 同样不得作为构建输入信号 -> apk_stale PASS。
+        now = time.time()
+        old_input = now - 100_000
+        apk_ts = now - 1_000
+        self._set_build_input_times(old_input)
+        os.utime(self.apk, (apk_ts, apk_ts))
+
+        future = now + 3600
+        test_file = (
+            self.root / "app" / "src" / "test" / "kotlin" / "screenshot"
+            / "StoreScreenScreenshotTest.kt"
+        )
+        test_file.parent.mkdir(parents=True, exist_ok=True)
+        test_file.write_text("class StoreScreenScreenshotTest\n", encoding="utf-8")
+        os.utime(test_file, (future, future))
+        debug_file = self.root / "app" / "src" / "testDebug" / "kotlin" / "DebugVariantTest.kt"
+        debug_file.parent.mkdir(parents=True, exist_ok=True)
+        debug_file.write_text("class DebugVariantTest\n", encoding="utf-8")
+        os.utime(debug_file, (future, future))
+        roborazzi_png = self.root / "app" / "src" / "test" / "roborazzi" / "shot.png"
+        roborazzi_png.parent.mkdir(parents=True, exist_ok=True)
+        roborazzi_png.write_bytes(b"png")
+        os.utime(roborazzi_png, (future, future))
+
+        fresh = vc.collect_build_input_freshness(self.root)
+        self.assertEqual(fresh.file_source, "filesystem walk")
+        self.assertIsNotNone(fresh.file_ts)
+        self.assertLess(fresh.file_ts, apk_ts, msg=fresh.file_label)
+        self.assertNotIn("src/test", fresh.file_label)
+        self.assertNotIn("testDebug", fresh.file_label)
+
+        rep = self._run_check()
+        findings = self._staleness(rep)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].status, "PASS", msg=findings[0].message)
+
     def test_missing_apk_adds_no_staleness_message(self) -> None:
         # APK 不存在时保持既有行为：不追加 apk_stale 消息。
         self.apk.unlink()

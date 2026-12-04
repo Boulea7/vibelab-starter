@@ -203,6 +203,40 @@ class WrapTextRuleTests(unittest.TestCase):
         for line in lines:
             self.assertLessEqual(counting_measure(line), 1020 + 1e-6)
 
+    def test_kinsoku_semicolon_at_break_never_starts_line(self) -> None:
+        # 避头尾回归：width=45 时「高频自动」(40) 放下、再加「；」(10) 溢出，
+        # 旧实现会在分号前断行，产出以「；」开头的行；修复后分号挤进上一行。
+        lines = self.wrap("高频自动；低频手动", width=45)
+        self.assertEqual(lines[0], "高频自动；")
+        self.assertFalse(
+            any(line.startswith("；") for line in lines),
+            msg=f"line starts with ；: {lines!r}",
+        )
+        self.assertEqual("".join(lines), "高频自动；低频手动")
+        # 挤入一个标点只允许超出宽度一个字形。
+        self.assertLessEqual(counting_measure(lines[0]), 45 + 10)
+
+    def test_kinsoku_all_forbidden_head_marks(self) -> None:
+        for mark in "，。、；：？！）】」』》〉…—%,.;:!?)]}":
+            with self.subTest(mark=mark):
+                lines = self.wrap(f"甲乙丙丁{mark}戊己庚辛", width=45)
+                self.assertFalse(
+                    any(line.startswith(mark) for line in lines),
+                    msg=f"mark {mark!r} at line head: {lines!r}",
+                )
+
+    def test_kinsoku_opening_bracket_never_ends_line(self) -> None:
+        lines = self.wrap("这是一个（括号开头）的例子内容", width=50)
+        self.assertFalse(lines[0].endswith("（"), msg=lines)
+        self.assertTrue(lines[1].startswith("（"), msg=lines)
+        for mark in "（【「『《〈([{":
+            with self.subTest(mark=mark):
+                wrapped = self.wrap(f"甲乙丙丁{mark}戊己庚辛", width=50)
+                self.assertFalse(
+                    any(line.endswith(mark) for line in wrapped[:-1]),
+                    msg=f"bracket {mark!r} at line tail: {wrapped!r}",
+                )
+
 
 @unittest.skipUnless(HAS_PIL, "Pillow 未安装；按 store/README.md 建 .venv 并安装 pillow 后运行")
 class WrapCjkFontTests(unittest.TestCase):
